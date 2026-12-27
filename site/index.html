@@ -4,29 +4,29 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>eterDB | Postgres with undo</title>
+  <title>eterDB | Postgres with undo for AI agents</title>
   <meta name="description"
-    content="PostgreSQL 18 with transaction-level undo. Reverse a bad UPDATE, a greedy DELETE, a dropped column or a whole incident, down to the rows it touched, while the database stays live." />
+    content="Give your agents a database that can undo. PostgreSQL 18 where an agent reverses its own bad UPDATE, greedy DELETE or dropped column, while the database stays live." />
 
   <link rel="canonical" href="https://eterdb.com/" />
 
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://eterdb.com/" />
   <meta property="og:site_name" content="eterDB" />
-  <meta property="og:title" content="eterDB | Postgres with undo" />
+  <meta property="og:title" content="eterDB | Postgres with undo for AI agents" />
   <meta property="og:description"
-    content="PostgreSQL 18 with transaction-level undo. Reverse a bad write down to the rows it touched, while the database stays live." />
+    content="PostgreSQL 18 with transaction-level undo. An agent can reverse its own bad write, down to the rows it touched, while the database stays live." />
   <meta property="og:image" content="https://eterdb.com/assets/og.png" />
   <meta property="og:image:type" content="image/png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
-  <meta property="og:image:alt" content="eterDB: Break production. Undo it. Even when an agent did it." />
+  <meta property="og:image:alt" content="eterDB: Give your agents a database that can undo." />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="eterDB | Postgres with undo" />
+  <meta name="twitter:title" content="eterDB | Postgres with undo for AI agents" />
   <meta name="twitter:description"
-    content="PostgreSQL 18 with transaction-level undo. Reverse a bad write down to the rows it touched, while the database stays live." />
+    content="PostgreSQL 18 with transaction-level undo. An agent can reverse its own bad write, down to the rows it touched, while the database stays live." />
   <meta name="twitter:image" content="https://eterdb.com/assets/og.png" />
-  <meta name="twitter:image:alt" content="eterDB: Break production. Undo it. Even when an agent did it." />
+  <meta name="twitter:image:alt" content="eterDB: Give your agents a database that can undo." />
   <meta name="theme-color" content="#fbfbfa" />
   <!-- The site is light-only and monochrome by design, so it declares `light`
        rather than `light dark`: the browser paints the canvas, scrollbars and
@@ -44,7 +44,7 @@
   <link rel="preload" href="/assets/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="preload" href="/assets/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="/fonts.css?v=20260809-1" />
-  <link rel="stylesheet" href="/styles.css?v=20260809-1" />
+  <link rel="stylesheet" href="/styles.css?v=20261227-1" />
 
   <script type="application/ld+json">
   {
@@ -72,7 +72,7 @@
         "operatingSystem": "Linux, macOS",
         "url": "https://eterdb.com/",
         "downloadUrl": "https://github.com/eterdb/eterdb",
-        "description": "PostgreSQL 18 with transaction-level undo. Reverse a committed transaction, or a whole incident, down to the rows it touched, on a live database. Recovers dropped columns and tables too.",
+        "description": "PostgreSQL 18 with transaction-level undo for AI agents. Reverse a committed transaction, or a whole incident, down to the rows it touched, on a live database. Recovers dropped columns and tables too.",
         "license": "https://www.apache.org/licenses/LICENSE-2.0",
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
       }
@@ -147,9 +147,9 @@
           </div>
         </div>
         <div class="hero-copy">
-          <h1 class="reveal d1">Break production.<br />Undo it.</h1>
-          <p class="hero-sub reveal d2">Postgres with transaction-level undo. Reverse one bad transaction, not the
-            whole database.</p>
+          <h1 class="reveal d1">Give your agents a database<br />that can undo.</h1>
+          <p class="hero-sub reveal d2">Postgres with transaction-level undo. When an agent breaks production, it
+            reverses the one bad transaction and every other write stays put.</p>
         </div>
       </div>
     </section>
@@ -230,19 +230,6 @@
       <div class="feat-grid">
         <div class="feat">
           <span class="feat-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none">
-              <g class="undo-spin">
-                <path stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none" d="M6 12a6 6 0 1 0 1.8-4.24"/>
-                <path fill="currentColor" d="M4.6 5.8 8.6 6.8 6.4 10.2Z"/>
-              </g>
-            </svg>
-          </span>
-          <span class="feat-name">Undo any write</span>
-          <span class="feat-sub">Reverse an <code>UPDATE</code>, a <code>DELETE</code>, or a whole bad batch after it commits.</span>
-        </div>
-
-        <div class="feat">
-          <span class="feat-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
               <path d="M5 7l5 5-5 5"/>
               <path d="M13 17h4.4"/>
@@ -256,13 +243,13 @@
         <div class="feat">
           <span class="feat-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="12" cy="12" r="8"/>
-              <path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4"/>
-              <circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/>
+              <path d="M2.8 12C5 8 8.2 6 12 6s7 2 9.2 6c-2.2 4-5.4 6-9.2 6s-7-2-9.2-6z"/>
+              <circle cx="12" cy="12" r="2.6"/>
+              <circle cx="12" cy="12" r=".9" fill="currentColor" stroke="none"/>
             </svg>
           </span>
-          <span class="feat-name">Surgical</span>
-          <span class="feat-sub">Only the rows the transaction touched. Every other write stays put.</span>
+          <span class="feat-name">Previews first</span>
+          <span class="feat-sub">Every undo is a dry run until <code>--apply</code>, so an agent sees the plan before it writes.</span>
         </div>
 
         <div class="feat">
@@ -275,7 +262,20 @@
             </svg>
           </span>
           <span class="feat-name">Dependency-aware</span>
-          <span class="feat-sub">Tracks reads too, so it catches the writes that depended on the bad one.</span>
+          <span class="feat-sub">Tracks reads too. If later work depends on the bad write, the undo stops and names it.</span>
+        </div>
+
+        <div class="feat">
+          <span class="feat-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <g class="undo-spin">
+                <path stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none" d="M6 12a6 6 0 1 0 1.8-4.24"/>
+                <path fill="currentColor" d="M4.6 5.8 8.6 6.8 6.4 10.2Z"/>
+              </g>
+            </svg>
+          </span>
+          <span class="feat-name">Surgical undo</span>
+          <span class="feat-sub">Reverse an <code>UPDATE</code>, a <code>DELETE</code> or a whole bad batch. Only the rows it touched change.</span>
         </div>
 
         <div class="feat">

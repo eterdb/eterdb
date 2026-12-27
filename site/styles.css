@@ -182,7 +182,7 @@ b { font-weight: 600; color: var(--ink); }
    the <img> in the DOM), and the panorama runs full + sharp below it, its white sky
    blends straight into the page, and the scene (and its smoke) is fully unobstructed. */
 .hero-copy {
-  order: -1; text-align: center; width: 100%; max-width: 860px;
+  order: -1; text-align: center; width: 100%; max-width: 1120px;
   margin: 0 auto; padding: clamp(28px, 5vw, 64px) var(--s-5) clamp(18px, 2.6vw, 30px);
 }
 .hero h1 {

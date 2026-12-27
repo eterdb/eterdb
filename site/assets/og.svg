@@ -9,10 +9,10 @@
     </g>
     <text x="74" y="38" font-family="Inter, sans-serif" font-size="32" font-weight="700" fill="#0a0a0a" letter-spacing="-0.5">eterDB</text>
   </g>
-  <text x="80" y="262" font-family="Inter, sans-serif" font-size="100" font-weight="800" fill="#0a0a0a" letter-spacing="-3">Break production.</text>
-  <text x="80" y="364" font-family="Inter, sans-serif" font-size="100" font-weight="800" fill="#0a0a0a" letter-spacing="-3">Undo it.</text>
-  <text x="80" y="452" font-family="Inter, sans-serif" font-size="64" font-weight="800" fill="#94948e" letter-spacing="-2">Even when an agent did it.</text>
-  <text x="80" y="524" font-family="Inter, sans-serif" font-size="29" font-weight="400" fill="#5d5d58">PostgreSQL 18 with transaction-level undo. Reverse a committed</text>
-  <text x="80" y="562" font-family="Inter, sans-serif" font-size="29" font-weight="400" fill="#5d5d58">transaction down to the rows it touched, while it stays live.</text>
+  <text x="80" y="236" font-family="Inter, sans-serif" font-size="100" font-weight="800" fill="#0a0a0a" letter-spacing="-3">Give your agents</text>
+  <text x="80" y="338" font-family="Inter, sans-serif" font-size="100" font-weight="800" fill="#0a0a0a" letter-spacing="-3">a database</text>
+  <text x="80" y="440" font-family="Inter, sans-serif" font-size="100" font-weight="800" fill="#94948e" letter-spacing="-3">that can undo.</text>
+  <text x="80" y="508" font-family="Inter, sans-serif" font-size="29" font-weight="400" fill="#5d5d58">PostgreSQL 18 with transaction-level undo. Reverse a committed</text>
+  <text x="80" y="546" font-family="Inter, sans-serif" font-size="29" font-weight="400" fill="#5d5d58">transaction down to the rows it touched, while it stays live.</text>
   <text x="80" y="606" font-family="JetBrains Mono, monospace" font-size="24" font-weight="500" fill="#0a0a0a">$ eter undo 8842 --apply</text>
 </svg>

@@ -1,7 +1,7 @@
 {
   "name": "eterDB",
   "short_name": "eterDB",
-  "description": "PostgreSQL 18 with transaction-level undo. Reverse a bad write down to the rows it touched, while the database stays live.",
+  "description": "PostgreSQL 18 with transaction-level undo. An agent can reverse its own bad write, down to the rows it touched, while the database stays live.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

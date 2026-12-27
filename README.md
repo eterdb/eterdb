@@ -10,9 +10,10 @@
 <h1 align="center">EterDB</h1>
 
 <p align="center">
-  <strong>PostgreSQL 18 with surgical, dependency-aware undo of live transactions.</strong><br />
-  Reverse one bad transaction, or a whole incident's worth, down to the exact rows it touched,
-  on a live database, with a clear "is this safe?" answer every time. Even when an agent did it.
+  <strong>Give your agents a database that can undo.</strong><br />
+  PostgreSQL 18 with surgical, dependency-aware undo. An agent can reverse its own bad transaction,
+  or a whole incident's worth, down to the exact rows it touched, on a live database, with a clear
+  "is this safe?" answer every time.
 </p>
 
 <p align="center">
@@ -22,10 +23,10 @@
 </p>
 
 <p align="center">
+  <a href="#for-ai-agents">For AI agents</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#the-eter-cli">CLI</a> ·
-  <a href="#for-ai-agents">For AI agents</a> ·
   <a href="#deployment">Deployment</a> ·
   <a href="https://eterdb.com/tech">Architecture</a>
 </p>
@@ -47,8 +48,7 @@ nothing to do with the migration. EterDB reverses the 1,200 rows and keeps the f
 
 It records the before and after image of every write to a tracked table, computes the
 compensating transaction for one transaction id, and applies it atomically against the live
-database. A human or the agent that made the change can run it, which matters now that agents
-write most new production database code and a committed transaction is treated as a permanent one.
+database. The agent that made the change can run it, and so can you.
 
 Point-in-time recovery is inside EterDB as the storage tier: `pg_basebackup` base backups plus
 archived-WAL replay, in unprivileged containers. It brings a dropped table back, since a
@@ -57,6 +57,22 @@ a change before it ships; this is for after.
 
 This repository is the open-source **engine, CLI, and sidecars**. The hosted multi-tenant control
 plane is not part of it.
+
+## For AI agents
+
+The agent that made the change can run the reversal itself.
+
+- **Undo previews by default.** `eter undo <txid>` is a dry run that returns the plan. Nothing is
+  written until `--apply`.
+- **Dependent undos are refused.** If a later transaction wrote or read the same rows, `--apply`
+  exits `4` and the preview names the dependents, so the agent knows when to stop and ask.
+- **The CLI is a stable machine interface.** Every command takes `--json`, and the exit code
+  carries the outcome, so an agent branches on it without parsing prose.
+- **`eter guide` prints the playbook.** Investigate with `eter log`, preview with
+  `eter preview <txid>`, apply with `eter undo <txid> --apply`.
+- **The website is agent-legible.** [eterdb.com/llms.txt](https://eterdb.com/llms.txt) is a
+  curated Markdown map ([llms.txt convention](https://llmstxt.org)) of the product and
+  architecture, for ingesting without scraping HTML.
 
 ## Quickstart
 
@@ -127,19 +143,6 @@ eter guide                                              # the agent playbook
 
 Exit codes: `0` ok · `2` usage · `3` not found · `4` dependent (undo refused) · `5` db ·
 `6` config · `7` prerequisite missing · `130` interrupted.
-
-## For AI agents
-
-The agent that made the change can run the reversal itself.
-
-- **The CLI is a stable machine interface.** `--json` on every command, and the exit code carries
-  the outcome, so an agent branches on it without parsing prose. Exit `4` is the "this undo is not
-  clean, a later transaction depends on it, stop and review" signal.
-- **`eter guide`** prints the playbook: investigate with `eter log`, preview with
-  `eter preview <txid>`, apply with `eter undo <txid> --apply`.
-- **The website is agent-legible.** [eterdb.com/llms.txt](https://eterdb.com/llms.txt) is a
-  curated Markdown map ([llms.txt convention](https://llmstxt.org)) of the product and
-  architecture, for ingesting without scraping HTML.
 
 ## Deployment
 
