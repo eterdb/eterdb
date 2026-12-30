@@ -26,7 +26,7 @@ permissions:
 # together; the pin exists because govulncheck flagged a crypto/tls fix shipped
 # only in this patch release (GO-2026-5856).
 env:
-  GO_VERSION: "1.26.6"
+  GO_VERSION: "1.26.12"
   GOLANGCI_LINT_VERSION: "v2.12.2"
 
 jobs:

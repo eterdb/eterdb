@@ -29,8 +29,8 @@ type captureConfig struct {
 	// reconcile is the backstop interval for reconciling publication membership
 	// with eter.tracked, in case a NOTIFY is missed.
 	reconcile time.Duration
-	// forward is the interval for the two-DB read-set forwarder (drain SSI-WAL →
-	// store → derive). Only runs when the metadata store is separate.
+	// forward is the interval of the DDL-log forwarder (two-DB) or the read-edge
+	// derive (single-DB).
 	forward time.Duration
 }
 

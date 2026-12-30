@@ -188,7 +188,7 @@ See [`sidecars/storage/README.md`](sidecars/storage/README.md).
 
 ```
 ext/eter/              the engine: track / preview_undo / undo / cohort / external-refs (the frozen SQL surface)
-ext/eter_ssi/          C extension: native SSI read-dependency capture + drain background worker
+ext/eter_ssi/          C extension: native SSI read-dependency capture
 pg/                    the observe-mode core patch (PG18) + build / validation notes
 cli/                   the agent-usable `eter` CLI (Go, cobra + pgx)
 sidecars/capture/      logical-decoding change capture into eter.history (Go)

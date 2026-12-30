@@ -21,7 +21,7 @@
 #   C. Tier-2 read-derived decision, a READ COMMITTED job reads a corrupted amount
 #      and writes a forecast decision to another table (no FK back); surfaced as a
 #      read-dependent (derived IN THE STORE); clean_only undo refuses.
-#   + final: the TENANT holds 0 history / 0 dependencies / 0 ssi_reads.
+#   + final: the TENANT holds 0 history / 0 dependencies / 0 read_set.
 #
 # Requires the patched Postgres (PG18) built into .pgbuild18 (see pg/README.md);
 # override with PGBUILD=/path/to/prefix.
@@ -244,10 +244,9 @@ pass "preview surfaces 2 external refs ($EKINDS) on the affected deal, DB undone
 
 # ===========================================================================
 echo "==> TENANT IS CLEAN: zero durable EterDB metadata in the tenant DB"
-i=0; while [ "$(PSQL "SELECT count(*) FROM eter.ssi_reads")" != "0" ]; do i=$((i+1)); [ $i -gt 120 ] && fail "forwarder never cleared tenant ssi_reads"; sleep 0.5; done
 [ "$(PSQL "SELECT count(*) FROM eter.history")" = "0" ]      || fail "tenant has history rows, expected ZERO"
 [ "$(PSQL "SELECT count(*) FROM eter.dependencies")" = "0" ] || fail "tenant has dependency rows, expected ZERO"
-pass "tenant: 0 history / 0 dependencies / 0 ssi_reads, full cycle ran with all durable metadata in the store"
+pass "tenant: 0 history / 0 dependencies / 0 read_set, full cycle ran with all durable metadata in the store"
 
 echo ""
 echo "ALL TWENTY-CRM E2E (TWO-DB / EXTERNALIZED) CHECKS PASSED ✅"

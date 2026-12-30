@@ -34,6 +34,7 @@ pass(){ echo "  ✓ $1"; }
 fail(){ echo "  ✗ $1"; exit 1; }
 
 cleanup(){
+  PSQL "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE 'eter_test_reads_%' AND database = current_database()" >/dev/null 2>&1 || true
   if [ "$STARTED_CLUSTER" = "1" ]; then
     "$PGB/pg_ctl" -D "$DATADIR" stop -m fast >/dev/null 2>&1 || true
   fi
@@ -63,11 +64,10 @@ PSQL "SELECT 1" >/dev/null || fail "patched cluster not reachable at $DB"
   -c "ALTER DATABASE $(PSQL 'SELECT current_database()') SET session_preload_libraries='eter_ssi';" \
   -c "ALTER DATABASE $(PSQL 'SELECT current_database()') SET eter_observe_mode=on;" \
   -c "ALTER DATABASE $(PSQL 'SELECT current_database()') SET eter.capture_mode='trigger';"
+"$PGB/psql" "$DB" -q -v ON_ERROR_STOP=1 -f test/reads-from-wal.sql >/dev/null
 [ "$(PSQL 'SHOW eter_observe_mode')" = "on" ] || fail "observe mode not on"
 pass "observe mode ON at READ COMMITTED"
 
-# fresh SSI-WAL: the PRE_COMMIT hook appends here; drain truncates it.
-: > "$DATADIR/eter_ssi.wal" 2>/dev/null || true
 
 echo "==> hunting false-cleans (randomized rounds + deterministic fixtures)"
 DATABASE_URL="$DB" node test/false-clean/harness.mjs

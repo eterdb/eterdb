@@ -78,13 +78,10 @@ CREATE TABLE IF NOT EXISTS eter.dependencies (
   PRIMARY KEY (txid, depends_on, kind)
 );
 
--- Forwarded SSI read-set (Phase 3 Inc 6, "collapse the tenant floor"). In two-DB
--- mode the read-set is captured in the tenant (SSI-WAL → eter_ssi.ssi_reads,
--- keyed by reloid) and FORWARDED to the store by the capture sidecar, with the
--- reloid resolved to its canonical table_name first (the store has no tenant
--- catalog). eter.derive_from_read_set() then derives the rw graph here, in the
--- store, so the tenant keeps no dependencies/durable read-set of its own. It is
--- part of the base engine (not the eter_ssi extension), so a plain eter store has it.
+-- SSI read-set. The eter_ssi commit hook emits it as a transactional logical
+-- message and the capture sidecar writes it here, in the same transaction as
+-- the reader's history rows. eter.derive_from_read_set() derives the rw graph.
+-- It is part of the base engine, so a plain eter store has it.
 CREATE TABLE IF NOT EXISTS eter.read_set (
   reader_xid  bigint  NOT NULL,
   table_name  text    NOT NULL,   -- canonical name (resolved in the tenant pre-forward)
@@ -647,10 +644,10 @@ BEGIN
     -- DB state only; these (Stripe charges, emails, ...) are NOT undone, Act 2.
     'external_refs', eter.external_refs(target_txid),
     -- Provenance: write-write is always exact; read-dependencies (rw) are
-    -- present when eter_ssi has captured + drained the SSI graph (strict mode).
+    -- present when the SSI graph has been derived from captured read sets.
     'dependency_basis', CASE WHEN coalesce(v_has_rw,false)
       THEN 'write-write exact + read-write from persisted SSI graph (strict mode)'
-      ELSE 'write-write exact; read-write deps require eter_ssi capture (strict mode), drained on refresh' END
+      ELSE 'write-write exact; read-write deps require eter_ssi capture' END
   );
 END;
 $$;
@@ -1067,9 +1064,8 @@ RETURNS bigint LANGUAGE sql AS $$
 $$;
 
 -- ----------------------------------------------------------------------------
--- Store-side read-dependency derivation (Phase 3 Inc 6)
---   Derive the rw graph from the FORWARDED read-set, in the store. Mirrors
---   eter_ssi.derive_dependencies but matches the relation by canonical
+-- Read-dependency derivation
+--   Derive the rw graph from eter.read_set. Matches the relation by canonical
 --   table_name (the store has no catalog to map a tenant reloid) and has no ctid
 --   to match on (logical-decoding writes carry none), so page/relation targets
 --   over-approximate to table level, the safe direction (extra conflict reviews,
@@ -1105,6 +1101,10 @@ CREATE OR REPLACE FUNCTION eter.derive_from_read_set() RETURNS integer
 LANGUAGE plpgsql AS $$
 DECLARE n integer;
 BEGIN
+  IF NOT EXISTS (SELECT FROM eter.read_set) THEN
+    RETURN 0;
+  END IF;
+
   -- Precompute each writer's comparable PK text ONCE (a MATERIALIZED CTE), not
   -- once per (read × write) pair: the old inline eter._read_set_pk(w...) in the
   -- join predicate, wrapped in an OR, forced a nested loop with a subquery-bearing
@@ -1112,15 +1112,22 @@ BEGIN
   -- read-sets the observe harvest now produces (a single sizeable read is
   -- thousands of rows). Split by match kind so the precise case is a hash join on
   -- (table_name, pk_text); same edges, same over-approximation, just set-based.
-  INSERT INTO eter.dependencies (txid, depends_on, kind, detail)
-  WITH w AS MATERIALIZED (
+  -- The staging rows are consumed by deleting them, so a row the sidecar appends
+  -- meanwhile stays for the next run, and capture is never blocked.
+  WITH s AS MATERIALIZED (
+    DELETE FROM eter.read_set RETURNING *
+  ),
+  w AS MATERIALIZED (
     SELECT h.txid, h.table_name, h.committed_at,
            eter._read_set_pk(h.table_name, h.pk) AS pk_text
-    FROM eter.history h WHERE NOT h.is_undo
+    FROM eter.history h
+    WHERE NOT h.is_undo AND h.table_name IN (SELECT table_name FROM s)
   ),
   r AS MATERIALIZED (
     SELECT DISTINCT ON (xid32) (h.txid % 4294967296)::bigint AS xid32, h.txid, h.committed_at
-    FROM eter.history h WHERE NOT h.is_undo ORDER BY xid32, h.txid
+    FROM eter.history h
+    WHERE NOT h.is_undo AND h.txid % 4294967296 IN (SELECT reader_xid FROM s)
+    ORDER BY xid32, h.txid
   ),
   edges AS (
     -- precise tuple match (PK resolved at read time): hash join on (table, pk).
@@ -1129,7 +1136,7 @@ BEGIN
     -- so drop reader-before-writer pairs, they are impossible reads, and keeping
     -- them let a recent scan spuriously "depend on" a table's entire write history.
     SELECT r.txid AS rtxid, w.txid AS wtxid, s.table_name, s.blk, s."off", s.read_pk, 'tuple' AS gran
-    FROM eter.read_set s
+    FROM s
     JOIN w ON w.table_name = s.table_name AND w.pk_text = s.read_pk
     JOIN r ON r.xid32 = s.reader_xid
     WHERE s.locktype = 2 AND s.read_pk IS NOT NULL AND w.txid <> r.txid
@@ -1139,7 +1146,7 @@ BEGIN
     -- (the store has no ctid to pin a block), the safe direction.
     SELECT r.txid, w.txid, s.table_name, s.blk, s."off", s.read_pk,
            CASE s.locktype WHEN 1 THEN 'page' WHEN 0 THEN 'relation' ELSE 'tuple' END
-    FROM eter.read_set s
+    FROM s
     JOIN w ON w.table_name = s.table_name
     JOIN r ON r.xid32 = s.reader_xid
     WHERE ((s.locktype = 2 AND s.read_pk IS NULL) OR s.locktype = 1 OR s.locktype = 0)
@@ -1152,6 +1159,7 @@ BEGIN
   -- exact row and seqscanned the table). The stored granularity is what preview's
   -- precision label reads, so it must be deterministic: DISTINCT ON keeps the
   -- best-ranked row per pair instead of letting ON CONFLICT keep an arbitrary one.
+  INSERT INTO eter.dependencies (txid, depends_on, kind, detail)
   SELECT DISTINCT ON (rtxid, wtxid) rtxid, wtxid, 'rw',
          jsonb_build_object('table', table_name, 'block', blk, 'offset', "off",
                             'pk', read_pk, 'granularity', gran)
@@ -1164,10 +1172,9 @@ BEGIN
     SET detail = EXCLUDED.detail
     WHERE eter._gran_rank(EXCLUDED.detail->>'granularity')
         < eter._gran_rank(eter.dependencies.detail->>'granularity');
+  -- A reader always reads an already-committed writer, so every consumed read
+  -- has had its chance to match.
   GET DIAGNOSTICS n = ROW_COUNT;
-  -- A reader always reads an already-committed writer, so every forwarded read has
-  -- had its chance to match; clear the staging so it does not grow unboundedly.
-  TRUNCATE eter.read_set;
   RETURN n;
 END;
 $$;
@@ -1481,7 +1488,7 @@ $$;
 -- Interim in-DB hardening (Phase 3, "Externalize durable metadata")
 --   While any eter.* metadata is still in the tenant DB, lock it away from
 --   the tenant role entirely: in the externalized/sidecar model the tenant never
---   touches eter, the sidecars + drain worker write it as a privileged role,
+--   touches eter, the sidecars write it as a privileged role,
 --   and the operator's CLI/server runs preview/undo privileged, so REVOKE ALL
 --   (including schema USAGE) is the correct, clean boundary. An event trigger
 --   also blocks any non-owner ALTER/DROP of a eter object (belt-and-suspenders

@@ -86,7 +86,7 @@ record() {
 
 # Bring up a fresh cluster + pgbench dataset for one (config, workload) cell.
 # Each workload gets its OWN cluster so measurements are independent and shared
-# memory (SSI predicate locks, the SSI-WAL drain backlog) never carries across
+# memory (SSI predicate locks, WAL retention) never carries across
 # workloads, a write-heavy observe run otherwise pins enough shared memory to
 # make a following read run fail with "out of shared memory".
 setup_cluster() {
@@ -168,21 +168,6 @@ run_config() {
     done
 
     if [ -n "$RECV_PID" ]; then kill "$RECV_PID" 2>/dev/null || true; wait "$RECV_PID" 2>/dev/null || true; RECV_PID=""; fi
-
-    if [ "$observe" = on ]; then
-      # Informational: how much read-dependency capture this workload left behind.
-      # Capture writes the per-db SSI-WAL, which the drain bgworker ingests into
-      # eter.ssi_reads and truncates, so an empty WAL means "fully drained",
-      # not "never fired", and a read-only workload may leave little persistent
-      # trace at sample time. This is a soft signal; the hard integrity gate is
-      # the zero-aborted-transactions check in record(). Warn, never fail.
-      # NB: trailing `|| true`, stat fails when the WAL was fully drained/absent,
-      # and under `set -e`+pipefail that would otherwise kill the script here.
-      local wal_sz reads
-      wal_sz=$( (stat -f%z "$DATA_DIR"/eter_ssi.*.wal 2>/dev/null | sort -n | tail -1) || true)
-      reads=$("$bin/psql" -p "$PORT" -U eter -d "$DB_NAME" -tAc "SELECT count(*) FROM eter.ssi_reads" 2>/dev/null || true)
-      echo "     observe capture: SSI-WAL=${wal_sz:-0} bytes, eter.ssi_reads=${reads:-0} rows"
-    fi
 
     "$bin/pg_ctl" -D "$DATA_DIR" -m immediate stop >/dev/null 2>&1
     rm -rf "$DATA_DIR"

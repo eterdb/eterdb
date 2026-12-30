@@ -36,7 +36,7 @@
 #      the aged backup (catalog row AND on-disk dir) are still present. The
 #      deferred cost lever for old/cold data is parquet/object-storage tiering,
 #      a COST tool, not a deletion policy.
-#   + final assertion: the TENANT holds 0 history / 0 dependencies / 0 ssi_reads.
+#   + final assertion: the TENANT holds 0 history / 0 dependencies / 0 read_set.
 #
 # Requires the patched Postgres (PG18) built into .pgbuild18 (see pg/README.md);
 # override with PGBUILD=/path/to/prefix.
@@ -57,7 +57,7 @@ META_MP=$WORK/pgmeta;                                           META_PORT=5504
 DBURL="postgres://eter@localhost:$PORT/eter"
 META_URL="postgres://eter@localhost:$META_PORT/eter_meta"
 SLOT=eter_slot
-FIX=/tmp/inventree_data.json
+FIX=/tmp/inventree_data-32e83c6.json
 # Sidecars are Go (docs/adr/0001-sidecars-in-go.md), build static binaries once.
 command -v go >/dev/null || { echo "Go toolchain required"; exit 1; }
 CAP=$WORK/eter-capture
@@ -139,7 +139,7 @@ psql "$META_URL" -q -f "$ROOT/ext/eter/eter.sql" >/dev/null
 pass "meta store up; engine applied (read-side derive + cohort are here)"
 
 echo "==> load the InvenTree demo dataset, then AMPLIFY to ~1M rows (aged-DB scale)"
-[ -f "$FIX" ] || curl -sSL -o "$FIX" https://raw.githubusercontent.com/inventree/demo-dataset/master/inventree_data.json
+[ -f "$FIX" ] || curl -sSL -o "$FIX" https://raw.githubusercontent.com/inventree/demo-dataset/32e83c63a444d1c850ef78e7feab1af95dcd862c/inventree_data.json
 node "$ROOT/test/inventree/gen-sql.mjs" "$FIX" > "$WORK/itree_load.sql"
 psql "$DBURL" -q -v ON_ERROR_STOP=1 -f "$WORK/itree_load.sql" >/dev/null
 # Clone stock_stockitem ~783x with fresh PKs (column list pulled from the catalog,
@@ -267,13 +267,12 @@ pass "$NBAD aged history rows + the ~60-day-old backup (catalog row + on-disk di
 # ===========================================================================
 echo "==> TENANT IS CLEAN: zero durable EterDB metadata in the tenant DB"
 # Under OBSERVE mode every read across the run staged SSI predicate-read targets in
-# the tenant's eter.ssi_reads; the capture sidecar's forwarder ships them to the
+# the tenant's eter.read_set; the capture sidecar's forwarder ships them to the
 # store and clears the tenant staging. Wait for that to drain before asserting.
-i=0; while [ "$(PSQL "SELECT count(*) FROM eter.ssi_reads")" != "0" ]; do i=$((i+1)); [ $i -gt 120 ] && fail "forwarder never cleared tenant ssi_reads (observe staging)"; sleep 0.5; done
 [ "$(PSQL "SELECT count(*) FROM eter.history")" = "0" ]      || fail "tenant has history rows, expected ZERO"
 [ "$(PSQL "SELECT count(*) FROM eter.dependencies")" = "0" ] || fail "tenant has dependency rows, expected ZERO"
-[ "$(PSQL "SELECT count(*) FROM eter.ssi_reads")" = "0" ]    || fail "tenant has staged reads, forwarder did not clear ssi_reads"
-pass "tenant: 0 history / 0 dependencies / 0 ssi_reads, full aged OBSERVE cycle, all durable metadata in the store"
+[ "$(PSQL "SELECT count(*) FROM eter.read_set")" = "0" ]    || fail "tenant has staged reads, reads were staged in the tenant"
+pass "tenant: 0 history / 0 dependencies / 0 read_set, full aged OBSERVE cycle, all durable metadata in the store"
 
 echo ""
 echo "ALL TEMPORAL-DEPTH (AGED DB / TWO-DB) CHECKS PASSED ✅"

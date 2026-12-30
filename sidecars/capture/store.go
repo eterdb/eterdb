@@ -12,7 +12,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -21,6 +24,7 @@ type commitBatch struct {
 	committedAt  string // ISO timestamp of the commit
 	commitEndLSN string // pg_lsn cursor: WAL position just past this commit
 	rows         []mappedRow
+	reads        readSet
 }
 
 type historyStore struct {
@@ -89,6 +93,14 @@ func (s *historyStore) writeCommit(ctx context.Context, batch commitBatch) (bool
 		}
 	}
 
+	// The read-set commits with the history rows and the cursor. A reader with no
+	// tracked write can never be an edge, so its reads are not stored.
+	if len(batch.rows) > 0 && len(batch.reads.tableName) > 0 {
+		if err := insertReads(ctx, tx, batch.txid, batch.reads); err != nil {
+			return false, err
+		}
+	}
+
 	if _, err := tx.Exec(ctx,
 		"UPDATE eter.capture_state SET last_commit_lsn = $2, updated_at = now() WHERE slot = $1",
 		s.slot, batch.commitEndLSN); err != nil {
@@ -98,6 +110,29 @@ func (s *historyStore) writeCommit(ctx context.Context, batch commitBatch) (bool
 		return false, err
 	}
 	return true, nil
+}
+
+// insertReads stages a reader's read-set. A value the store rejects as data
+// (SQLSTATE class 22 or 54) drops the read-set with an error in the log, so that
+// one message cannot stop capture; any other failure fails the commit.
+func insertReads(ctx context.Context, tx pgx.Tx, txid int64, rs readSet) error {
+	sub, err := tx.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = sub.Exec(ctx,
+		`INSERT INTO eter.read_set (reader_xid, table_name, blk, "off", locktype, read_pk)
+		 SELECT $1, * FROM unnest($2::text[], $3::bigint[], $4::int[], $5::int[], $6::text[])`,
+		txid, rs.tableName, rs.blk, rs.off, rs.locktype, rs.readPK)
+	if err == nil {
+		return sub.Commit(ctx)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || (pgErr.Code[:2] != "22" && pgErr.Code[:2] != "54") {
+		return err
+	}
+	logError("read set rejected", map[string]any{"txid": txid, "err": err.Error()})
+	return sub.Rollback(ctx)
 }
 
 // jsonOrNil marshals a row to a JSON string, or returns a nil interface (SQL

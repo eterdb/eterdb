@@ -162,13 +162,10 @@ func (c *DirectClient) Show(ctx context.Context, txid int64) ([]map[string]any, 
 // previewRaw returns the raw jsonb plan so the externalized undo path can pass
 // the engine's own plan back to undo_rows verbatim.
 func (c *DirectClient) previewRaw(ctx context.Context, txid int64) ([]byte, error) {
-	// Two-DB: the capture sidecar forwards the SSI read-set into the store; derive
-	// the rw graph there ON DEMAND now (preview is rare and runs long after
-	// capture, so the history stream has caught up, sound).
-	if c.separate {
-		if _, err := c.metaPool.Exec(ctx, "SELECT eter.derive_from_read_set()"); err != nil {
-			return nil, err
-		}
+	// The capture sidecar stores the SSI read-set with the history it belongs to;
+	// derive the rw graph from it on demand.
+	if _, err := c.metaPool.Exec(ctx, "SELECT eter.derive_from_read_set()"); err != nil {
+		return nil, err
 	}
 	var b []byte
 	err := c.metaPool.QueryRow(ctx, "SELECT eter.preview_undo($1) AS preview_undo", txid).Scan(&b)
@@ -253,12 +250,10 @@ func (c *DirectClient) Undo(ctx context.Context, txid int64, mode UndoMode) (map
 }
 
 func (c *DirectClient) PreviewCohort(ctx context.Context, sel CohortSelector) (map[string]any, error) {
-	// Derive the rw graph from the forwarded read-set FIRST, exactly as the
-	// per-txn path does, otherwise observe-mode preview and apply disagree.
-	if c.separate {
-		if _, err := c.metaPool.Exec(ctx, "SELECT eter.derive_from_read_set()"); err != nil {
-			return nil, err
-		}
+	// Derive the rw graph from the read-set FIRST, exactly as the per-txn path
+	// does, otherwise observe-mode preview and apply disagree.
+	if _, err := c.metaPool.Exec(ctx, "SELECT eter.derive_from_read_set()"); err != nil {
+		return nil, err
 	}
 	var b []byte
 	err := c.metaPool.QueryRow(ctx,

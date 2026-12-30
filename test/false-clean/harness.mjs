@@ -16,7 +16,7 @@
 //   commit ordering.
 //
 // THE STRICT GATE, rw-edge recall (not just preview classification):
-//   eter.derive_dependencies() emits the exact (R, W, 'rw') tuple even when a
+//   eter.derive_from_read_set() emits the exact (R, W, 'rw') tuple even when a
 //   read coarsens to page/relation granularity (it joins R to every write in the
 //   table). So if R truly read a row W wrote, the pair (R, W) MUST appear in
 //   eter.dependencies, at SOME granularity, or capture missed it. A TRUE
@@ -112,7 +112,8 @@ async function setup() {
 async function resetRound() {
   const c = await pool.connect();
   try {
-    await c.query(`TRUNCATE eter.history, eter.dependencies, eter.ssi_reads`);
+    await c.query('SELECT eter.load_reads()');   // discard earlier messages
+    await c.query(`TRUNCATE eter.history, eter.dependencies, eter.read_set, eter.test_reads`);
     await c.query(`UPDATE fc.items SET ver = 0, payload = 'seed'`);
     await c.query(`SELECT setval('fc.verseq', 1, false)`);
   } finally { c.release(); }
@@ -244,14 +245,14 @@ async function round(roundIdx) {
   await resetRound();
   const { verToWriter, records } = await generateWorkload(roundIdx, TXNS);
 
-  // Drain SSI-WAL + derive the rw graph, but do NOT truncate eter.ssi_reads
+  // Drain SSI-WAL + derive the rw graph, but do NOT truncate eter.test_reads
   // yet, we keep the raw read targets so a missing edge can be root-caused
   // (refresh_dependencies() would truncate them). We truncate after analysis.
   const c = await pool.connect();
   let depSet, derived;
   try {
-    const dr = (await c.query('SELECT eter.drain_ssi_wal() AS n')).rows[0].n;
-    const de = (await c.query('SELECT eter.derive_dependencies() AS n')).rows[0].n;
+    const dr = (await c.query('SELECT eter.load_reads() AS n')).rows[0].n;
+    const de = (await c.query('SELECT eter.derive_from_read_set() AS n')).rows[0].n;
     derived = { drained: dr, derived_edges: de };
     const deps = await c.query(`SELECT txid, depends_on FROM eter.dependencies WHERE kind='rw'`);
     depSet = new Set(deps.rows.map(d => `${d.txid}|${d.depends_on}`));
@@ -305,7 +306,7 @@ async function round(roundIdx) {
 
   // bound ssi_reads growth across rounds now that analysis is done
   const ct = await pool.connect();
-  try { await ct.query('TRUNCATE eter.ssi_reads'); } finally { ct.release(); }
+  try { await ct.query('TRUNCATE eter.test_reads'); } finally { ct.release(); }
 }
 
 // Root-cause each missing (R, W) edge against the eagerly-captured read_pk:
@@ -326,18 +327,19 @@ async function classifyMissing(missing) {
       const [r, w] = p.split('|').map(Number);
       const q = await c.query(
         `WITH w AS (
-           SELECT table_name::regclass::oid::bigint reloid,
-                  eter._pk_text(table_name, pk) pktext,
-                  eter._tid_block(tid) blk, eter._tid_off(tid) "off"
+           SELECT table_name,
+                  eter._read_set_pk(table_name, pk) pktext,
+                  split_part(btrim(tid::text, '()'), ',', 1)::bigint blk,
+                  split_part(btrim(tid::text, '()'), ',', 2)::int "off"
            FROM eter.history WHERE txid = $2 AND NOT is_undo
          ),
-         r AS (SELECT * FROM eter.ssi_reads WHERE reader_xid = $1 % 4294967296)
+         r AS (SELECT * FROM eter.test_reads WHERE reader_xid = $1 % 4294967296)
          SELECT
-           EXISTS (SELECT 1 FROM r JOIN w ON r.reloid=w.reloid
+           EXISTS (SELECT 1 FROM r JOIN w ON r.table_name=w.table_name
                    WHERE r.locktype=2 AND r.read_pk = w.pktext)                       exact,
-           EXISTS (SELECT 1 FROM r JOIN w ON r.reloid=w.reloid AND r.blk=w.blk AND r."off"=w."off"
+           EXISTS (SELECT 1 FROM r JOIN w ON r.table_name=w.table_name AND r.blk=w.blk AND r."off"=w."off"
                    WHERE r.locktype=2 AND r.read_pk IS NOT NULL AND r.read_pk <> w.pktext) residual,
-           EXISTS (SELECT 1 FROM r JOIN w ON r.reloid=w.reloid
+           EXISTS (SELECT 1 FROM r JOIN w ON r.table_name=w.table_name
                    WHERE r.locktype=2 AND r.read_pk IS NULL)                          nullgap`,
         [r, w]);
       const row = q.rows[0];
@@ -345,13 +347,13 @@ async function classifyMissing(missing) {
         const xid32 = r % 4294967296;
         const sr = (await c.query(
           `SELECT count(*) n, count(*) FILTER (WHERE locktype=2) tup, count(*) FILTER (WHERE read_pk IS NOT NULL) withpk
-           FROM eter.ssi_reads WHERE reader_xid = $1`, [xid32])).rows[0];
+           FROM eter.test_reads WHERE reader_xid = $1`, [xid32])).rows[0];
         const rh = (await c.query(`SELECT count(*) n FROM eter.history WHERE txid=$1 AND NOT is_undo`, [r])).rows[0].n;
-        const tot = (await c.query(`SELECT count(*) n, count(DISTINCT reader_xid) readers FROM eter.ssi_reads`)).rows[0];
+        const tot = (await c.query(`SELECT count(*) n, count(DISTINCT reader_xid) readers FROM eter.test_reads`)).rows[0];
         console.log(`      DBG miss R=${r} W=${w}: R-ssi_reads=${sr.n} (tuple=${sr.tup}, withpk=${sr.withpk}) ` +
           `R-history=${rh} | global ssi_reads=${tot.n} across ${tot.readers} readers`);
-        const reads = (await c.query(`SELECT reloid, blk, "off", locktype FROM eter.ssi_reads WHERE reader_xid=$1 ORDER BY locktype`, [xid32])).rows;
-        console.log(`        R reads: ${reads.map(x => `lt${x.locktype}@${x.reloid}:(${x.blk},${x.off})`).join(' ')}`);
+        const reads = (await c.query(`SELECT table_name, blk, "off", locktype FROM eter.test_reads WHERE reader_xid=$1 ORDER BY locktype`, [xid32])).rows;
+        console.log(`        R reads: ${reads.map(x => `lt${x.locktype}@${x.table_name}:(${x.blk},${x.off})`).join(' ')}`);
         const near = (await c.query(`SELECT txid, table_name, op, count(*) c FROM eter.history WHERE txid BETWEEN $1-2 AND $1+2 GROUP BY 1,2,3 ORDER BY 1`, [r])).rows;
         console.log(`        history near R: ${near.map(x => `${x.txid}:${x.op}${x.table_name.replace('fc.','')}x${x.c}`).join(' ') || 'NONE'}`);
         const fcitems_oid = (await c.query(`SELECT 'fc.items'::regclass::oid::bigint o`)).rows[0].o;
@@ -361,9 +363,9 @@ async function classifyMissing(missing) {
         tally.exact++;
         if (process.env.FC_DEBUG === '1' && tally.exact === 1) {
           const reads = (await c.query(
-            `SELECT s.reloid, s.blk, s."off", s.read_pk
-             FROM eter.ssi_reads s WHERE s.reader_xid = $1 % 4294967296 AND s.locktype=2
-               AND s.read_pk = (SELECT eter._pk_text(table_name, pk) FROM eter.history WHERE txid=$2 AND NOT is_undo LIMIT 1)`,
+            `SELECT s.table_name, s.blk, s."off", s.read_pk
+             FROM eter.test_reads s WHERE s.reader_xid = $1 % 4294967296 AND s.locktype=2
+               AND s.read_pk = (SELECT eter._read_set_pk(table_name, pk) FROM eter.history WHERE txid=$2 AND NOT is_undo LIMIT 1)`,
             [r, w])).rows;
           const rhist = (await c.query(`SELECT count(*) n, min(table_name) t FROM eter.history WHERE txid=$1 AND NOT is_undo`, [r])).rows[0];
           const resolved = (await c.query(
@@ -541,7 +543,7 @@ async function tier2SurfacingLoss() {
     await c0.query(`DROP TABLE IF EXISTS fc.decisions;
       CREATE TABLE fc.decisions (id bigint PRIMARY KEY, item_id bigint, ver bigint, note text);`);
     await c0.query(`SELECT eter.track('fc.decisions')`);
-    await c0.query('TRUNCATE eter.history, eter.dependencies, eter.ssi_reads');
+    await c0.query('TRUNCATE eter.history, eter.dependencies, eter.test_reads');
   } finally { c0.release(); }
 
   // build episodes: W writes item i; R reads item i + writes a decision row
@@ -580,8 +582,8 @@ async function tier2SurfacingLoss() {
   // drain + derive, then check whether each R is still surfaced for its W
   const cd = await pool.connect();
   try {
-    await cd.query('SELECT eter.drain_ssi_wal()');
-    await cd.query('SELECT eter.derive_dependencies()');
+    await cd.query('SELECT eter.load_reads()');
+    await cd.query('SELECT eter.derive_from_read_set()');
   } finally { cd.release(); }
 
   let dropped = 0, cleanVerdict = 0;
@@ -633,8 +635,11 @@ async function sidecarProbe() {
     try {
       await c.query('TRUNCATE eter.dependencies');
       if (nullTids) await c.query('UPDATE eter.history SET tid = NULL WHERE tid IS NOT NULL');
-      await c.query('SELECT eter.drain_ssi_wal()');   // first call drains; later calls no-op
-      await c.query('SELECT eter.derive_dependencies()');
+      // derive truncates read_set, so restage this workload's reads for each mode.
+      await c.query('SELECT eter.load_reads()');
+      await c.query('TRUNCATE eter.read_set');
+      await c.query('INSERT INTO eter.read_set SELECT * FROM eter.test_reads');
+      await c.query('SELECT eter.derive_from_read_set()');
       const d = await c.query(`SELECT txid, depends_on FROM eter.dependencies WHERE kind='rw'`);
       const set = new Set(d.rows.map(x => `${x.txid}|${x.depends_on}`));
       let hit = 0; for (const p of truePairs) if (set.has(p)) hit++;
@@ -648,7 +653,7 @@ async function sidecarProbe() {
   note(`sidecar-mode probe (${truePairs.size} true read-deps): ` +
        `trigger-mode recall=${pct(trig)} | sidecar-mode recall=${pct(side)}`);
   const ct = await pool.connect();
-  try { await ct.query('TRUNCATE eter.ssi_reads'); } finally { ct.release(); }
+  try { await ct.query('TRUNCATE eter.test_reads'); } finally { ct.release(); }
   note(`      → with eager read-capture both modes match by the PK resolved at the reader's PRE_COMMIT, ` +
        `so the explicit post-workload churn+vacuum no longer drops edges (it did pre-fix, when matching ` +
        `re-resolved stale ctids at drain). The sidecar path (tid NULL) is now sound, not just over-approx.`);

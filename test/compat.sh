@@ -51,6 +51,7 @@ warn(){ echo "  ! $1"; }
 fail(){ echo "  ✗ $1"; FAILED=$((FAILED+1)); }
 
 cleanup(){
+  PSQL "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE 'eter_test_reads_%' AND database = current_database()" >/dev/null 2>&1 || true
   if [ "$STARTED_CLUSTER" = "1" ]; then
     "$PGB/pg_ctl" -D "$DATADIR" stop -m fast >/dev/null 2>&1 || true
   fi
@@ -93,6 +94,7 @@ PSQLF -f ext/eter/eter.sql >/dev/null
 PSQLF -c "DROP EXTENSION IF EXISTS eter_ssi; CREATE EXTENSION eter_ssi;" \
       -c "ALTER DATABASE compat SET session_preload_libraries='eter_ssi';" \
       -c "ALTER DATABASE compat SET eter_observe_mode=on;" >/dev/null
+PSQLF -f test/reads-from-wal.sql >/dev/null
 # new sessions from here pick up the preload + observe GUC
 [ "$(PSQL 'SHOW eter_observe_mode')" = "on" ] || { echo "observe mode not on"; exit 1; }
 [ "$(PSQL 'SHOW default_transaction_isolation')" = "read committed" ] || { echo "not RC"; exit 1; }
@@ -194,7 +196,7 @@ coexist(){
 -- row image. capture_mode='trigger' is the test-only override (product default
 -- 'auto' = sidecar, which refuses without one).
 SET eter.capture_mode='trigger';
-TRUNCATE eter.history, eter.dependencies, eter.ssi_reads, eter.markers,
+TRUNCATE eter.history, eter.dependencies, eter.read_set, eter.markers,
          eter.tracked, eter.undo_txn RESTART IDENTITY CASCADE;
 DROP TABLE IF EXISTS compat_t, compat_sink CASCADE;
 CREATE TABLE compat_t (id bigint PRIMARY KEY, val $coltype);
@@ -222,7 +224,6 @@ SQL
   if [ "$setup_failed" = 1 ]; then
     return 0   # extension-specific setup failure (custom type / AM index), a real result
   fi
-  : > "$DATADIR/eter_ssi.wal" 2>/dev/null || true
 
   # W1: clean write to id=1 (nobody reads it)
   local W1 W2

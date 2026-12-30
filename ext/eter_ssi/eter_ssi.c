@@ -8,17 +8,13 @@
  * isolation machinery (SSI), predicate (SIREAD) locks recording what each
  * transaction read, then discards it at commit. We retain it.
  *
- * At XACT_EVENT_PRE_COMMIT, for a SERIALIZABLE read-write transaction, we read
- * the committing backend's predicate locks via the exported
- * GetPredicateLockStatusData() and append them to a per-database append-only
- * "SSI-WAL" file (DataDir/eter_ssi.<dboid>.wal), tagging each with the read
- * row's primary key (resolved eagerly at read time from a stashed tuple copy,
- * see eter_resolve_pk_from_tuple below, so it survives vacuum). The commit is
- * NOT made to wait on any metadata write. A separate drain step
- * (eter.drain_ssi_wal(), the C function below) ingests the WAL into
- * eter.ssi_reads; SQL then matches those reads to writes by (table, primary
- * key) to produce read-dependency edges (matching by PK rather than ctid lets
- * edges resolve in sidecar mode, where logical-decoding writes have no ctid).
+ * At XACT_EVENT_PRE_COMMIT we read the committing backend's predicate locks and
+ * emit them as a transactional logical message (prefix "eter_ssi"), tagging each
+ * read row with its primary key (resolved from a copy taken at read time). The
+ * read set is therefore part of the transaction's own WAL: it reaches the
+ * capture sidecar together with the transaction's writes, exactly when the
+ * transaction commits, and never if it rolls back. The sidecar stores it in
+ * eter.read_set and eter.derive_from_read_set() turns it into dependency edges.
  *
  * Modes
  * -----
@@ -28,13 +24,6 @@
  * - Read-only transactions have no assigned xid and are skipped, they can never
  *   be an undo target nor constrain a reversal (matches the pitch's exemption).
  *
- * Draining
- * --------
- * The append-only SSI-WAL is per-database (eter_ssi.<dboid>.wal). It is
- * drained either explicitly (eter.refresh_dependencies()) or, when the
- * library is in shared_preload_libraries, automatically by a background worker
- * (eter_ssi.drain_database / eter_ssi.drain_interval_ms). A shared-memory
- * ring buffer (vs. the file) remains a later optimization.
  */
 #include "postgres.h"
 
@@ -47,32 +36,26 @@
 #include "access/transam.h"
 #include "catalog/index.h"			/* IndexGetRelation */
 #include "catalog/pg_type.h"			/* INT8ARRAYOID, INT4ARRAYOID, TEXTARRAYOID */
-#include "executor/spi.h"
 #include "fmgr.h"
 #include "miscadmin.h"
+#include "replication/message.h"	/* LogLogicalMessage */
 #include "optimizer/cost.h"			/* max_parallel_workers_per_gather */
 #include "optimizer/planner.h"		/* planner_hook, standard_planner */
-#include "pgstat.h"
-#include "postmaster/bgworker.h"
-#include "postmaster/interrupt.h"
 #include "storage/bufmgr.h"
-#include "storage/fd.h"
-#include "storage/ipc.h"
-#include "storage/latch.h"
 #include "storage/lock.h"
 #include "storage/predicate.h"		/* patched engine exports eter_observe_mode */
 #include "storage/predicate_internals.h"
 #include "storage/proc.h"
-#include "tcop/tcopprot.h"			/* die() */
-#include "utils/array.h"
+#include "mb/pg_wchar.h"
+#include "varatt.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/json.h"			/* escape_json */
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
-#include "utils/snapmgr.h"
 
 PG_MODULE_MAGIC;
 
@@ -87,11 +70,6 @@ static const bool eter_observe_mode = false;
 #endif
 
 void _PG_init(void);
-PGDLLEXPORT void eter_ssi_worker_main(Datum main_arg);
-
-/* GUCs (background-worker drain) */
-static char *eter_drain_database = NULL;
-static int	eter_drain_interval_ms = 1000;
 
 /*
  * Max rows per relation a single transaction's SEQUENTIAL scan captures
@@ -116,13 +94,7 @@ static int	eter_drain_interval_ms = 1000;
  * is gated on closing the residual (see PLAN observe-precision lever 3).
  */
 static int	eter_max_seqscan_capture = 0;
-
-/* Per-database SSI-WAL path, so each database drains only its own captures. */
-static void
-eter_ssi_wal_path(char *buf, size_t len)
-{
-	snprintf(buf, len, "%s/eter_ssi.%u.wal", DataDir, MyDatabaseId);
-}
+static char *eter_read_transport = NULL;
 
 /*
  * Resolve an (already-open) relation + heap tuple to the row's primary key as
@@ -164,6 +136,17 @@ eter_resolve_pk_from_tuple(Relation rel, HeapTuple tup)
 		d = heap_getattr(tup, attno, td, &isnull);
 		if (isnull)
 			continue;
+		/*
+		 * A key value stored out of line cannot be fetched here: PRE_COMMIT may
+		 * hold no snapshot, and vacuum may have removed the chunks. Leave the
+		 * read unpinned, which records it at table level.
+		 */
+		if (TupleDescAttr(td, attno - 1)->attlen == -1 &&
+			VARATT_IS_EXTERNAL(DatumGetPointer(d)))
+		{
+			index_close(idx, AccessShareLock);
+			return NULL;
+		}
 		typ = TupleDescAttr(td, attno - 1)->atttypid;
 		getTypeOutputInfo(typ, &outfn, &varlena);
 		if (pk.len > 0)
@@ -558,72 +541,152 @@ eter_reset_read_stash(void)
 }
 
 /*
- * Hex transport for the SSI-WAL: a resolved PK is arbitrary text (could contain
- * tabs/newlines), but the WAL is a tab-delimited line file, so the PK field is
- * hex-encoded on write and decoded on drain. Keeps the file format trivially
- * parseable without quoting rules.
+ * The canonical table name, as eter.history.table_name records it: unqualified
+ * in public and eter (the capture sidecar's search_path), qualified elsewhere.
+ * Resolved here, in the reading transaction, so it holds even if the table is
+ * dropped before the sidecar decodes the message. NULL for a vanished relation.
  */
-static const char eter_hexdig[] = "0123456789abcdef";
-
-static void
-eter_hex_encode(const char *src, int len, char *dst)
-{
-	int			i;
-
-	for (i = 0; i < len; i++)
-	{
-		dst[2 * i] = eter_hexdig[(unsigned char) src[i] >> 4];
-		dst[2 * i + 1] = eter_hexdig[(unsigned char) src[i] & 0x0f];
-	}
-	dst[2 * len] = '\0';
-}
-
-static int
-eter_hexval(char c)
-{
-	if (c >= '0' && c <= '9')
-		return c - '0';
-	if (c >= 'a' && c <= 'f')
-		return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F')
-		return c - 'A' + 10;
-	return -1;
-}
-
-/* Decode hex `src` into a palloc'd, nul-terminated string. */
 static char *
-eter_hex_decode(const char *src)
+eter_table_name(Oid reloid)
 {
-	int			slen = strlen(src);
-	int			olen = slen / 2;
-	char	   *out = palloc(olen + 1);
-	int			i;
+	char	   *rel = get_rel_name(reloid);
+	char	   *nsp;
+	char	   *name;
+	bool		save_quote_all = quote_all_identifiers;
 
-	for (i = 0; i < olen; i++)
+	if (rel == NULL)
+		return NULL;
+	nsp = get_namespace_name(get_rel_namespace(reloid));
+	if (nsp == NULL)
+		return NULL;
+	/* A session setting must not change how the store matches the name. */
+	quote_all_identifiers = false;
+	if (strcmp(nsp, "public") == 0 || strcmp(nsp, "eter") == 0)
+		name = pstrdup(quote_identifier(rel));
+	else
+		name = quote_qualified_identifier(nsp, rel);
+	quote_all_identifiers = save_quote_all;
+	return name;
+}
+
+/* A read set larger than this is split across several messages. */
+#define ETER_MSG_BYTES (16 * 1024 * 1024)
+
+/* The primary keys read from one table at one lock granularity. */
+typedef struct EterReadGroup
+{
+	Oid			reloid;
+	int			locktype;
+	StringInfoData pks;			/* comma-separated JSON values */
+} EterReadGroup;
+
+/* The read set being collected, at PRE_COMMIT only. */
+typedef struct EterReadMsg
+{
+	List	   *groups;			/* a handful: one per (table, locktype) */
+	Size		bytes;
+} EterReadMsg;
+
+/*
+ * Emit the collected groups inside the committing transaction, as
+ * [["table",locktype,["pk"|null,...]],...], and start over.
+ */
+static void
+eter_emit_reads(EterReadMsg *msg)
+{
+	StringInfoData buf;
+	ListCell   *lc;
+	char	   *utf8;
+
+	if (msg->groups == NIL)
+		return;
+
+	initStringInfo(&buf);
+	foreach(lc, msg->groups)
 	{
-		int			hi = eter_hexval(src[2 * i]);
-		int			lo = eter_hexval(src[2 * i + 1]);
+		EterReadGroup *g = (EterReadGroup *) lfirst(lc);
+		char	   *name = eter_table_name(g->reloid);
 
-		if (hi < 0 || lo < 0)
-		{
-			out[i] = '\0';
-			return out;
-		}
-		out[i] = (char) ((hi << 4) | lo);
+		if (name == NULL)
+			continue;
+		appendStringInfoChar(&buf, buf.len == 0 ? '[' : ',');
+		appendStringInfoChar(&buf, '[');
+		escape_json(&buf, name);
+		appendStringInfo(&buf, ",%d,[", g->locktype);
+		appendBinaryStringInfo(&buf, g->pks.data, g->pks.len);
+		appendStringInfoString(&buf, "]]");
 	}
-	out[olen] = '\0';
-	return out;
+	msg->groups = NIL;
+	msg->bytes = 0;
+
+	if (buf.len == 0)
+		return;
+	appendStringInfoChar(&buf, ']');
+	/* Logical decoding does not convert message content, so send UTF-8. */
+	utf8 = pg_server_to_any(buf.data, buf.len, PG_UTF8);
+#if PG_VERSION_NUM >= 170000
+	(void) LogLogicalMessage("eter_ssi", utf8, strlen(utf8), true, false);
+#else
+	(void) LogLogicalMessage("eter_ssi", utf8, strlen(utf8), true);
+#endif
+	if (utf8 != buf.data)
+		pfree(utf8);
+	pfree(buf.data);
+}
+
+/* Add one read record. A NULL pk means "not pinned to a row". */
+static void
+eter_append_read(EterReadMsg *msg, Oid reloid, int locktype, const char *pk)
+{
+	EterReadGroup *g = NULL;
+	ListCell   *lc;
+	int			before;
+
+	/* System catalogs are never undo targets. */
+	if (reloid < FirstNormalObjectId)
+		return;
+
+	foreach(lc, msg->groups)
+	{
+		EterReadGroup *c = (EterReadGroup *) lfirst(lc);
+
+		if (c->reloid == reloid && c->locktype == locktype)
+		{
+			g = c;
+			break;
+		}
+	}
+	if (g == NULL)
+	{
+		g = (EterReadGroup *) palloc(sizeof(EterReadGroup));
+		g->reloid = reloid;
+		g->locktype = locktype;
+		initStringInfo(&g->pks);
+		msg->groups = lappend(msg->groups, g);
+	}
+	else if (pk == NULL && locktype != PREDLOCKTAG_TUPLE)
+		return;					/* one table-level entry says it all */
+
+	before = g->pks.len;
+	if (g->pks.len > 0)
+		appendStringInfoChar(&g->pks, ',');
+	if (pk != NULL)
+		escape_json(&g->pks, pk);
+	else
+		appendStringInfoString(&g->pks, "null");
+
+	msg->bytes += g->pks.len - before;
+	if (msg->bytes >= ETER_MSG_BYTES)
+		eter_emit_reads(msg);
 }
 
 /*
- * At PRE_COMMIT: append this transaction's SIREAD predicate-lock targets to the
- * SSI-WAL. One line per (reader_xid, reloid, block, offset, locktype, read_pk),
- * where read_pk is the row's primary key resolved EAGERLY here, while the read
- * tuple is still live (no vacuum has run since the read), hex-encoded, or "-"
- * for non-tuple (page/relation) targets. Resolving at capture rather than at
- * drain is what makes read↔write matching sound: the drain runs arbitrarily
- * later and races vacuum/HOT line-pointer reuse, which silently mis-resolves a
- * stale ctid to a different row (the false-clean the completeness harness found).
+ * At PRE_COMMIT: emit this transaction's SIREAD predicate-lock targets as one
+ * logical message, one record per (table, block, offset, locktype, read_pk).
+ * read_pk is the row's primary key resolved here from the read-time tuple copy,
+ * or null for page/relation targets. Resolving now rather than later is what
+ * keeps matching sound: a later lookup races vacuum/HOT line-pointer reuse and
+ * mis-resolves a stale ctid to a different row.
  */
 static void
 eter_ssi_capture(void)
@@ -631,8 +694,7 @@ eter_ssi_capture(void)
 	TransactionId myxid;
 	PREDICATELOCKTARGETTAG *tags;
 	int			ntags;
-	char		path[MAXPGPATH];
-	FILE	   *f;
+	EterReadMsg msg = {NIL, 0};
 	int			i;
 	bool		use_stash;
 
@@ -705,15 +767,6 @@ eter_ssi_capture(void)
 	if ((tags == NULL || ntags == 0) && !use_stash)
 		return;
 
-	eter_ssi_wal_path(path, sizeof(path));
-	f = AllocateFile(path, "a");
-	if (f == NULL)
-	{
-		ereport(WARNING,
-				(errmsg("eter_ssi: could not open SSI-WAL \"%s\": %m", path)));
-		return;
-	}
-
 	if (use_stash)
 	{
 		HASH_SEQ_STATUS seq;
@@ -726,8 +779,6 @@ eter_ssi_capture(void)
 		while ((e = (EterReadEntry *) hash_seq_search(&seq)) != NULL)
 		{
 			char	   *pktext = NULL;
-			char	   *pkhex = NULL;
-			char	   *pkfield = "-";
 
 			if (e->key.reloid != rel_open)
 			{
@@ -743,21 +794,7 @@ eter_ssi_capture(void)
 			else if (rel != NULL)	/* copy gone → PRE_COMMIT fetch (read-time accurate) */
 				pktext = eter_resolve_pk_text(e->key.reloid, e->key.blk, e->key.off);
 
-			if (pktext != NULL)
-			{
-				int			l = strlen(pktext);
-
-				pkhex = palloc(2 * l + 1);
-				eter_hex_encode(pktext, l, pkhex);
-				pkfield = pkhex;
-				pfree(pktext);
-			}
-			fprintf(f, "%u\t%u\t%u\t%u\t%d\t%s\n",
-					(uint32) myxid, (uint32) e->key.reloid,
-					(uint32) e->key.blk, (uint32) e->key.off,
-					PREDLOCKTAG_TUPLE, pkfield);
-			if (pkhex != NULL)
-				pfree(pkhex);
+			eter_append_read(&msg, e->key.reloid, PREDLOCKTAG_TUPLE, pktext);
 		}
 		if (rel != NULL)
 			relation_close(rel, AccessShareLock);
@@ -826,8 +863,7 @@ eter_ssi_capture(void)
 					hash_search(EterCoveredIdx, &rrelid, HASH_FIND, NULL) != NULL)
 					continue;
 
-				fprintf(f, "%u\t%u\t0\t0\t%d\t-\n",
-						(uint32) myxid, (uint32) heaprel, PREDLOCKTAG_RELATION);
+				eter_append_read(&msg, heaprel, PREDLOCKTAG_RELATION, NULL);
 				continue;
 			}
 
@@ -843,15 +879,10 @@ eter_ssi_capture(void)
 				if (sr != NULL && !sr->overflow)
 					continue;	/* fully captured per-row → coarse line redundant */
 			}
-			fprintf(f, "%u\t%u\t%u\t%u\t%d\t-\n",
-					(uint32) myxid,
-					(uint32) rrelid,
-					(uint32) GET_PREDICATELOCKTARGETTAG_PAGE(tag),
-					(uint32) GET_PREDICATELOCKTARGETTAG_OFFSET(tag),
-					PREDLOCKTAG_RELATION);
+			eter_append_read(&msg, rrelid, PREDLOCKTAG_RELATION, NULL);
 		}
 
-		FreeFile(f);
+		eter_emit_reads(&msg);
 		return;
 	}
 
@@ -868,8 +899,7 @@ eter_ssi_capture(void)
 		BlockNumber blk;
 		OffsetNumber off;
 		int			ty;
-		char	   *pkfield = "-";
-		char	   *pkhex = NULL;
+		char	   *pktext = NULL;
 
 		db = GET_PREDICATELOCKTARGETTAG_DB(tag);
 		if (db != MyDatabaseId)
@@ -900,39 +930,18 @@ eter_ssi_capture(void)
 		}
 
 		if (ty == PREDLOCKTAG_TUPLE)
-		{
-			char	   *pktext = eter_resolve_pk_text(relid, blk, off);
+			pktext = eter_resolve_pk_text(relid, blk, off);
 
-			if (pktext != NULL)
-			{
-				int			l = strlen(pktext);
-
-				pkhex = palloc(2 * l + 1);
-				eter_hex_encode(pktext, l, pkhex);
-				pkfield = pkhex;
-				pfree(pktext);
-			}
-		}
-
-		fprintf(f, "%u\t%u\t%u\t%u\t%d\t%s\n",
-				(uint32) myxid,
-				(uint32) relid,
-				(uint32) blk,
-				(uint32) off,
-				ty,
-				pkfield);
-
-		if (pkhex != NULL)
-			pfree(pkhex);
+		eter_append_read(&msg, relid, ty, pktext);
 	}
 
-	FreeFile(f);
+	eter_emit_reads(&msg);
 }
 
 static void
 eter_ssi_xact_callback(XactEvent event, void *arg)
 {
-	if (event == XACT_EVENT_PRE_COMMIT)
+	if (event == XACT_EVENT_PRE_COMMIT || event == XACT_EVENT_PRE_PREPARE)
 		eter_ssi_capture();
 
 	/* Free the per-transaction read-PK stash at every transaction end. */
@@ -940,72 +949,6 @@ eter_ssi_xact_callback(XactEvent event, void *arg)
 		event == XACT_EVENT_PREPARE ||
 		event == XACT_EVENT_PARALLEL_COMMIT || event == XACT_EVENT_PARALLEL_ABORT)
 		eter_reset_read_stash();
-}
-
-/*
- * Background worker: periodically drain + derive the SSI graph for one database,
- * so dependencies appear without an explicit eter.refresh_dependencies() call.
- * One worker drains one database (eter_ssi.drain_database); multiple databases
- * would each need their own worker, a deliberate, documented limitation for now.
- */
-void
-eter_ssi_worker_main(Datum main_arg)
-{
-	pqsignal(SIGTERM, die);
-	pqsignal(SIGHUP, SignalHandlerForConfigReload);
-	BackgroundWorkerUnblockSignals();
-	BackgroundWorkerInitializeConnection(eter_drain_database, NULL, 0);
-
-#ifndef ETER_STRICT_ONLY
-	/*
-	 * The drain worker only READS eter.ssi_reads/history/dependencies to derive
-	 * edges; it must not itself capture (self-noise in the SSI-WAL) and it must
-	 * keep full parallelism for the derive joins. Exempt this session from observe
-	 * mode regardless of any per-database default (ALTER DATABASE ... SET
-	 * eter_observe_mode=on), which would otherwise also trip the serialize-under-
-	 * observe planner_hook on every derive.
-	 */
-	SetConfigOption("eter_observe_mode", "off", PGC_USERSET, PGC_S_SESSION);
-#endif
-
-	for (;;)
-	{
-		(void) WaitLatch(MyLatch,
-						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-						 eter_drain_interval_ms, PG_WAIT_EXTENSION);
-		ResetLatch(MyLatch);
-		CHECK_FOR_INTERRUPTS();
-
-		if (ConfigReloadPending)
-		{
-			ConfigReloadPending = false;
-			ProcessConfigFile(PGC_SIGHUP);
-		}
-
-		/*
-		 * Drain in its own transaction. Tolerate errors (e.g. the target DB has
-		 * not installed eter_ssi yet) by aborting and retrying next tick.
-		 */
-		StartTransactionCommand();
-		PushActiveSnapshot(GetTransactionSnapshot());
-		PG_TRY();
-		{
-			if (SPI_connect() == SPI_OK_CONNECT)
-			{
-				SPI_execute("SELECT eter.refresh_dependencies()", false, 0);
-				SPI_finish();
-			}
-			PopActiveSnapshot();
-			CommitTransactionCommand();
-		}
-		PG_CATCH();
-		{
-			EmitErrorReport();
-			FlushErrorState();
-			AbortCurrentTransaction();
-		}
-		PG_END_TRY();
-	}
 }
 
 /*
@@ -1102,221 +1045,18 @@ _PG_init(void)
 	eter_index_read_hook = eter_index_read;
 #endif
 
-	/*
-	 * PGC_SIGHUP (not PGC_POSTMASTER): a POSTMASTER custom GUC can only be
-	 * created during shared_preload startup, and would FATAL if this library is
-	 * also loaded later via session_preload_libraries. SIGHUP is definable any
-	 * time; the worker reads it once at postmaster startup, so changing it needs
-	 * a restart to re-register the worker.
-	 */
-	DefineCustomStringVariable("eter_ssi.drain_database",
-							   "Database whose SSI-WAL the background worker drains.",
-							   NULL, &eter_drain_database, "",
-							   PGC_SIGHUP, 0, NULL, NULL, NULL);
-	DefineCustomIntVariable("eter_ssi.drain_interval_ms",
-							"Interval between background SSI-WAL drains (ms).",
-							NULL, &eter_drain_interval_ms, 1000, 50, 600000,
-							PGC_SIGHUP, GUC_UNIT_MS, NULL, NULL, NULL);
 	DefineCustomIntVariable("eter_ssi.max_seqscan_capture",
 							"Max rows per relation a transaction's seqscan captures per-tuple before falling back to a coarse table-level read dependency.",
 							"0 (default) disables per-row seqscan capture, reads behind a seqscan stay table-level over-approximations, preserving full read-edge recall. Raising it suppresses the coarse line for fully-captured seqscans (a tighter dependent set) at the cost of exposing the read->PRE_COMMIT residual.",
 							&eter_max_seqscan_capture, 0, 0, INT_MAX,
 							PGC_USERSET, 0, NULL, NULL, NULL);
+	/* The capture sidecar refuses a loaded library that lacks this. */
+	DefineCustomStringVariable("eter_ssi.read_transport",
+							   "How this library hands read sets to the capture sidecar.",
+							   NULL, &eter_read_transport, "wal",
+							   PGC_INTERNAL, GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	MarkGUCPrefixReserved("eter_ssi");
 
-	/* The drain worker requires shared_preload_libraries + a configured DB. */
-	if (!process_shared_preload_libraries_in_progress)
-		return;
-	if (eter_drain_database == NULL || eter_drain_database[0] == '\0')
-		return;
-
-	{
-		BackgroundWorker worker;
-
-		memset(&worker, 0, sizeof(worker));
-		worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
-		worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
-		worker.bgw_restart_time = 5;
-		snprintf(worker.bgw_library_name, BGW_MAXLEN, "eter_ssi");
-		snprintf(worker.bgw_function_name, BGW_MAXLEN, "eter_ssi_worker_main");
-		snprintf(worker.bgw_name, BGW_MAXLEN, "eter_ssi drain worker");
-		snprintf(worker.bgw_type, BGW_MAXLEN, "eter_ssi drain");
-		worker.bgw_main_arg = (Datum) 0;
-		RegisterBackgroundWorker(&worker);
-	}
-}
-
-/*
- * How many SSI-WAL records to accumulate before one set-based INSERT. The drain
- * used to do one INSERT per line (one SPI round-trip per read target), which made
- * it the write-path bottleneck under sustained observe capture, the SSI-WAL
- * backed up ~129 MB in 60s because ingest could not keep pace (perf report). We
- * now coalesce up to ETER_DRAIN_BATCH rows into a single array-parameter
- * `unnest` INSERT, cutting round-trips and per-statement planning by ~3 orders of
- * magnitude. 1024 keeps the constructed arrays comfortably small while amortising
- * SPI/executor overhead.
- */
-#define ETER_DRAIN_BATCH 1024
-
-/*
- * Insert one batch of parsed read targets with a single set-based statement:
- * unnest the six column arrays so N rows cost one SPI call instead of N. Caller
- * builds the Datum arrays (and the per-element NULL flags for read_pk) in a
- * memory context it resets between batches; nothing here outlives the call.
- */
-static void
-eter_drain_flush(int n, Datum *xid, Datum *rel, Datum *blk,
-					Datum *off, Datum *ty, Datum *pk, bool *pknull)
-{
-	Datum		arrvals[6];
-	Oid			argtypes[6] = {INT8ARRAYOID, INT8ARRAYOID, INT8ARRAYOID,
-							   INT4ARRAYOID, INT4ARRAYOID, TEXTARRAYOID};
-	bool		pk_has_null = false;
-	int			i;
-
-	if (n == 0)
-		return;
-
-	arrvals[0] = PointerGetDatum(construct_array(xid, n, INT8OID, 8, true, TYPALIGN_DOUBLE));
-	arrvals[1] = PointerGetDatum(construct_array(rel, n, INT8OID, 8, true, TYPALIGN_DOUBLE));
-	arrvals[2] = PointerGetDatum(construct_array(blk, n, INT8OID, 8, true, TYPALIGN_DOUBLE));
-	arrvals[3] = PointerGetDatum(construct_array(off, n, INT4OID, 4, true, TYPALIGN_INT));
-	arrvals[4] = PointerGetDatum(construct_array(ty, n, INT4OID, 4, true, TYPALIGN_INT));
-
-	for (i = 0; i < n; i++)
-		if (pknull[i])
-		{
-			pk_has_null = true;
-			break;
-		}
-
-	if (pk_has_null)
-	{
-		int			dims[1] = {n};
-		int			lbs[1] = {1};
-
-		arrvals[5] = PointerGetDatum(construct_md_array(pk, pknull, 1, dims, lbs,
-														TEXTOID, -1, false, TYPALIGN_INT));
-	}
-	else
-		arrvals[5] = PointerGetDatum(construct_array(pk, n, TEXTOID, -1, false, TYPALIGN_INT));
-
-	SPI_execute_with_args(
-						   "INSERT INTO eter.ssi_reads "
-						   "(reader_xid, reloid, blk, off, locktype, read_pk) "
-						   "SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], "
-						   "$4::int[], $5::int[], $6::text[])",
-						   6, argtypes, arrvals, NULL, false, 0);
-}
-
-/*
- * eter.drain_ssi_wal() -> int
- * Ingest the append-only SSI-WAL into eter.ssi_reads, then truncate it.
- * Returns the number of read-target records ingested. Runs off the hot path.
- *
- * Records are parsed and coalesced into ETER_DRAIN_BATCH-sized set-based
- * INSERTs (see eter_drain_flush) rather than one INSERT per line, the drain
- * is what bounds sustainable write-side observe capture, so it must ingest in
- * bulk to keep pace with the SSI-WAL.
- */
-PG_FUNCTION_INFO_V1(eter_ssi_drain);
-
-Datum
-eter_ssi_drain(PG_FUNCTION_ARGS)
-{
-	char		path[MAXPGPATH];
-	FILE	   *f;
-	char		line[1024];
-	int			count = 0;
-	int			n = 0;
-	Datum		xid[ETER_DRAIN_BATCH];
-	Datum		rel[ETER_DRAIN_BATCH];
-	Datum		blk[ETER_DRAIN_BATCH];
-	Datum		off[ETER_DRAIN_BATCH];
-	Datum		ty[ETER_DRAIN_BATCH];
-	Datum		pk[ETER_DRAIN_BATCH];
-	bool		pknull[ETER_DRAIN_BATCH];
-	MemoryContext batchctx;
-	MemoryContext oldctx;
-
-	eter_ssi_wal_path(path, sizeof(path));
-
-	f = AllocateFile(path, "r");
-	if (f == NULL)
-		PG_RETURN_INT32(0);		/* nothing captured yet */
-
-	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "eter_ssi: SPI_connect failed");
-
-	/*
-	 * Decoded PKs and the per-batch arrays are built here and freed wholesale by
-	 * resetting this context after each flush, so the drain's memory stays flat
-	 * regardless of how large the SSI-WAL grew.
-	 */
-	batchctx = AllocSetContextCreate(CurrentMemoryContext,
-									 "eter_ssi drain batch",
-									 ALLOCSET_DEFAULT_SIZES);
-	oldctx = MemoryContextSwitchTo(batchctx);
-
-	while (fgets(line, sizeof(line), f) != NULL)
-	{
-		unsigned int rxid,
-					rrel,
-					rblk,
-					roff;
-		int			rty;
-		char		pkhex[512];
-
-		/* Current 6-field format (with read_pk); tolerate the old 5-field one. */
-		if (sscanf(line, "%u\t%u\t%u\t%u\t%d\t%511s", &rxid, &rrel, &rblk, &roff, &rty, pkhex) != 6)
-		{
-			if (sscanf(line, "%u\t%u\t%u\t%u\t%d", &rxid, &rrel, &rblk, &roff, &rty) != 5)
-				continue;
-			pkhex[0] = '-';
-			pkhex[1] = '\0';
-		}
-
-		xid[n] = Int64GetDatum((int64) rxid);
-		rel[n] = Int64GetDatum((int64) rrel);
-		blk[n] = Int64GetDatum((int64) rblk);
-		off[n] = Int32GetDatum((int32) roff);
-		ty[n] = Int32GetDatum(rty);
-		if (pkhex[0] == '-' && pkhex[1] == '\0')
-		{
-			pk[n] = (Datum) 0;
-			pknull[n] = true;
-		}
-		else
-		{
-			pk[n] = CStringGetTextDatum(eter_hex_decode(pkhex));
-			pknull[n] = false;
-		}
-		n++;
-		count++;
-
-		if (n == ETER_DRAIN_BATCH)
-		{
-			eter_drain_flush(n, xid, rel, blk, off, ty, pk, pknull);
-			n = 0;
-			MemoryContextReset(batchctx);
-		}
-	}
-
-	if (n > 0)
-		eter_drain_flush(n, xid, rel, blk, off, ty, pk, pknull);
-
-	MemoryContextSwitchTo(oldctx);
-	MemoryContextDelete(batchctx);
-
-	FreeFile(f);
-
-	/* Truncate the WAL now that it is ingested. */
-	f = AllocateFile(path, "w");
-	if (f != NULL)
-		FreeFile(f);
-
-	SPI_finish();
-	PG_RETURN_INT32(count);
 }
 
 /*
@@ -1325,9 +1065,8 @@ eter_ssi_drain(PG_FUNCTION_ARGS)
  * SQL utility wrapper over eter_resolve_pk_text(): resolve a physical heap
  * location to the row's primary key as comma-joined text in index-key order.
  *
- * NOTE: read↔write matching no longer calls this at drain time, the PK is now
- * resolved EAGERLY at the reader's PRE_COMMIT (see eter_ssi_capture) and
- * stored in eter.ssi_reads.read_pk, because a drain-time resolution races
+ * NOTE: read↔write matching does not call this later: the PK is resolved at the
+ * reader's PRE_COMMIT (see eter_ssi_capture), because a later resolution races
  * vacuum/line-pointer reuse and mis-resolves stale ctids (the false-clean the
  * completeness harness found). This function is kept for diagnostics and as a
  * point-in-time helper; it carries the same staleness caveat if called late.

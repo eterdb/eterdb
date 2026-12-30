@@ -263,13 +263,12 @@ wait_drain "SELECT count(*) FROM eter.read_set" 1 M
 pass "history in store; read-set forwarded to the store ($($PSQL_M "SELECT count(*) FROM eter.read_set") staged reads)"
 
 # The tenant holds NO dependency graph and NO durable read-set, the forwarder
-# truncates ssi_reads each cycle, and derive never runs in the tenant. Under observe
+# truncates read_set each cycle, and derive never runs in the tenant. Under observe
 # every read stages SIREAD targets, so wait for the forwarder to drain them first.
-i=0; while [ "$($PSQL_T "SELECT count(*) FROM eter.ssi_reads")" != "0" ]; do i=$((i+1)); [ "$i" -gt 120 ] && fail "forwarder never cleared tenant ssi_reads"; sleep 0.5; done
 [ "$($PSQL_T "SELECT count(*) FROM eter.history")" = "0" ]      || fail "tenant has history rows, expected ZERO"
 [ "$($PSQL_T "SELECT count(*) FROM eter.dependencies")" = "0" ] || fail "tenant has dependency rows, expected ZERO"
-[ "$($PSQL_T "SELECT count(*) FROM eter.ssi_reads")" = "0" ]    || fail "tenant has staged reads, forwarder did not clear ssi_reads"
-pass "tenant is clean: 0 history, 0 dependencies, 0 ssi_reads (capture-only)"
+[ "$($PSQL_T "SELECT count(*) FROM eter.read_set")" = "0" ]    || fail "tenant has staged reads, reads were staged in the tenant"
+pass "tenant is clean: 0 history, 0 dependencies, 0 read_set (capture-only)"
 
 # preview triggers derive_from_read_set IN THE STORE, then classifies.
 CLASS=$($ETER preview "$W" --json | jget classification)

@@ -235,10 +235,10 @@
   </figure>
 
   <p>
-    In-engine there is a read-capture hook, an append-only file the reads are written to,
+    In-engine there is a read-capture hook, the step that writes those reads to the WAL at commit,
     per-backend bookkeeping of what has been read, and the functions that apply compensating DML.
     The dependency graph is derived in the metadata store, at the point an undo is requested, from
-    reads forwarded there after commit.
+    reads that arrive with each committed transaction.
   </p>
   <p>
     Revert latency therefore depends on the transaction rather than on the database.
@@ -427,7 +427,7 @@ ctid = <span class="c-num">(0, 2)</span>
     <p>
       Sidecar-mode writes carry no stable ctid to match against, so a read has to become
       <code>(table, primary key)</code> at some point, and the timing decides whether the edge
-      survives. Resolving at <b>drain time</b>, by reading the physical tuple slot, is too late:
+      survives. Resolving <b>after commit</b>, by reading the physical tuple slot, is too late:
       vacuum or HOT-pruning can have reused that line pointer for a different row by then, so the
       key resolves to the wrong row, the read-edge is lost, and a dependent transaction is reported
       clean.

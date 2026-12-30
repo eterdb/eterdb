@@ -15,6 +15,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/signal"
 	"sync"
@@ -38,6 +39,7 @@ type pendingTxn struct {
 	xid         int64
 	committedAt string
 	changes     []pendingChange
+	reads       readSet
 }
 
 func main() {
@@ -70,6 +72,7 @@ func main() {
 	}
 
 	for _, step := range []func() error{
+		func() error { return checkReadTransport(ctx, tenantPool) },
 		func() error { return ensurePublication(ctx, tenantPool, cfg.publication) },
 		func() error { return ensureSlot(ctx, tenantPool, cfg.slot) },
 		func() error { return ensureCaptureState(ctx, metaPool, cfg.slot) },
@@ -147,19 +150,20 @@ func main() {
 		}
 	})
 
-	// Two-DB forwarders: keep durable eter data out of the tenant. The read-set
-	// forwarder derives the SSI rw graph in the store; the DDL-log forwarder ships
-	// the destructive-DDL recovery index to the store. Single-DB mode leaves rw
-	// derivation to the eter_ssi bgworker and keeps ddl_log in the one DB.
+	// Two-DB: the DDL-log forwarder ships the destructive-DDL recovery index to
+	// the store. Single-DB: derive rw edges continuously, so the eter.* SQL
+	// surface sees them without a call through the CLI.
 	if cfg.metaSeparate() {
-		rsf := newReadSetForwarder(tenantPool, metaPool)
 		ddl := newDdlLogForwarder(tenantPool, metaPool)
 		go ticker(ctx, cfg.forward, func() {
-			if err := rsf.forwardOnce(ctx); err != nil {
-				logError("forward failed", map[string]any{"err": err.Error()})
-			}
 			if err := ddl.forwardOnce(ctx); err != nil {
 				logError("ddl forward failed", map[string]any{"err": err.Error()})
+			}
+		})
+	} else {
+		go ticker(ctx, cfg.forward, func() {
+			if _, err := metaPool.Exec(ctx, "SELECT eter.derive_from_read_set()"); err != nil {
+				logError("derive failed", map[string]any{"err": err.Error()})
 			}
 		})
 	}
@@ -199,7 +203,35 @@ func newPool(ctx context.Context, dsn, appName string) (*pgxpool.Pool, error) {
 	}
 	cfg.ConnConfig.RuntimeParams["search_path"] = "public, eter"
 	cfg.ConnConfig.RuntimeParams["application_name"] = appName
+	cfg.ConnConfig.RuntimeParams["client_encoding"] = "UTF8"
 	return pgxpool.NewWithConfig(ctx, cfg)
+}
+
+// checkReadTransport refuses an engine whose loaded eter_ssi predates read sets
+// in the WAL: every read dependency would be lost without an error.
+func checkReadTransport(ctx context.Context, pool *pgxpool.Pool) error {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	var installed bool
+	if err := conn.QueryRow(ctx,
+		"SELECT EXISTS (SELECT FROM pg_extension WHERE extname = 'eter_ssi')").Scan(&installed); err != nil || !installed {
+		return err
+	}
+	// Calling into the library loads it, if the server has not already.
+	if _, err := conn.Exec(ctx, "SELECT eter.resolve_pk(0, 0, 0)"); err != nil {
+		return err
+	}
+	var transport *string
+	if err := conn.QueryRow(ctx, "SELECT current_setting('eter_ssi.read_transport', true)").Scan(&transport); err != nil {
+		return err
+	}
+	if transport == nil || *transport != "wal" {
+		return errors.New("the engine's eter_ssi is older than this sidecar: upgrade and restart the engine")
+	}
+	return nil
 }
 
 // listenTracked opens a dedicated connection, LISTENs for tracked-set changes,
@@ -212,6 +244,7 @@ func listenTracked(ctx context.Context, dsn string, refresh func() error) {
 		return
 	}
 	connCfg.RuntimeParams["search_path"] = "public, eter"
+	connCfg.RuntimeParams["client_encoding"] = "UTF8"
 	conn, err := pgx.ConnectConfig(ctx, connCfg)
 	if err != nil {
 		logError("listen connect failed", map[string]any{"err": err.Error()})
@@ -258,13 +291,15 @@ func streamOnce(ctx context.Context, cfg captureConfig, store *historyStore, get
 	}
 	replCfg.RuntimeParams["replication"] = "database"
 	replCfg.RuntimeParams["application_name"] = "eter-capture"
+	// Row values arrive in UTF-8, as the read-set messages do.
+	replCfg.RuntimeParams["client_encoding"] = "UTF8"
 	conn, err := pgconn.ConnectConfig(ctx, replCfg)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
 
-	pluginArgs := []string{"proto_version '1'", "publication_names '" + cfg.publication + "'"}
+	pluginArgs := []string{"proto_version '1'", "messages 'true'", "publication_names '" + cfg.publication + "'"}
 	// startLSN 0 → the server resumes from the slot's confirmed_flush_lsn; any
 	// re-delivered commit is filtered by the store's LSN cursor (exactly-once).
 	if err := pglogrepl.StartReplication(ctx, conn, cfg.slot, 0,
@@ -354,6 +389,13 @@ func handleLogical(ctx context.Context, data []byte, relations map[uint32]*pglog
 		appendChange(*txn, relations, getTracked, m.RelationID, "U", m.OldTuple, m.NewTuple)
 	case *pglogrepl.DeleteMessage:
 		appendChange(*txn, relations, getTracked, m.RelationID, "D", m.OldTuple, nil)
+	case *pglogrepl.LogicalDecodingMessage:
+		if *txn != nil && m.Transactional && m.Prefix == readSetPrefix {
+			// Skip what cannot be decoded: failing here would replay it forever.
+			if err := (*txn).reads.add(m.Content); err != nil {
+				logError("read set skipped", map[string]any{"txid": (*txn).xid, "err": err.Error()})
+			}
+		}
 	case *pglogrepl.CommitMessage:
 		t := *txn
 		*txn = nil
@@ -365,14 +407,21 @@ func handleLogical(ctx context.Context, data []byte, relations map[uint32]*pglog
 			committedAt:  t.committedAt,
 			commitEndLSN: m.TransactionEndLSN.String(),
 		}
+		batch.reads = t.reads
 		for _, c := range t.changes {
 			batch.rows = append(batch.rows, mapChange(c.table, c.pkCols, c.change))
+		}
+		// No tracked rows, nothing to store. Writing anyway would make the sidecar
+		// capture its own cursor update without end when the store is the tenant.
+		if len(batch.rows) == 0 {
+			*clientPos = m.TransactionEndLSN
+			return false, nil
 		}
 		written, err := store.writeCommit(ctx, batch)
 		if err != nil {
 			return false, err
 		}
-		if written && len(batch.rows) > 0 {
+		if written {
 			logInfo("committed", map[string]any{"txid": batch.txid, "rows": len(batch.rows), "lsn": batch.commitEndLSN})
 		}
 		*clientPos = m.TransactionEndLSN

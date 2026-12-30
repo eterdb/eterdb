@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # First-boot bootstrap for the EterDB engine image: initialize the cluster,
-# turn on observe-mode capture (eter_ssi preloaded + the drain bgworker + the
+# turn on observe-mode capture (eter_ssi preloaded + the
 # eter_observe_mode GUC), install the eter SQL engine and the eter_ssi
 # extension, then exec postgres. Idempotent, re-running with an existing data
 # dir just starts the server.
@@ -38,7 +38,6 @@ archive_command = 'test ! -f "${ETER_WAL_ARCHIVE}/%f" && cp "%p" "${ETER_WAL_ARC
 CONF
   fi
   cat >> "$PGDATA/postgresql.conf" <<CONF
-eter_ssi.drain_database = '${POSTGRES_DB}'
 # SSI predicate-lock pool, observe depends on predicate locks; raise it (the
 # default exhausts under load → "out of shared memory"). See test/perf-overhead.
 max_pred_locks_per_transaction = 1024

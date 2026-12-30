@@ -37,12 +37,13 @@ PSQL "SELECT 1" >/dev/null || fail "patched cluster not reachable at $DB"
 "$PGB/psql" "$DB" -q -c "DROP EXTENSION IF EXISTS eter_ssi; CREATE EXTENSION eter_ssi;" \
   -c "ALTER DATABASE $(PSQL 'SELECT current_database()') SET session_preload_libraries='eter_ssi';" \
   -c "ALTER DATABASE $(PSQL 'SELECT current_database()') SET eter_observe_mode=on;"
+"$PGB/psql" "$DB" -q -v ON_ERROR_STOP=1 -f test/reads-from-wal.sql >/dev/null
 "$PGB/psql" "$DB" -q -v ON_ERROR_STOP=1 <<'SQL'
 -- Tests observe-mode READ capture, not the write-capture substrate, so it uses
 -- the trigger oracle for write-history. capture_mode='trigger' is the test-only
 -- override (product default 'auto' = sidecar, which refuses without one).
 SET eter.capture_mode='trigger';
-TRUNCATE eter.history, eter.dependencies, eter.ssi_reads, eter.markers, eter.tracked;
+TRUNCATE eter.history, eter.dependencies, eter.read_set, eter.markers, eter.tracked;
 DROP TABLE IF EXISTS public.orders, public.products CASCADE;
 CREATE TABLE public.products (id bigint PRIMARY KEY, price_cents int);
 CREATE TABLE public.orders   (id bigint PRIMARY KEY, product_id bigint, charged_cents int);
@@ -54,7 +55,6 @@ SQL
 [ "$(PSQL 'SHOW default_transaction_isolation')" = "read committed" ] || fail "expected READ COMMITTED"
 pass "observe mode ON at READ COMMITTED (no SERIALIZABLE)"
 
-: > "$DATADIR/eter_ssi.wal" 2>/dev/null || true
 
 echo "==> W writes product 1; R (READ COMMITTED) reads it and writes an order"
 W=$(PSQL "WITH u AS (UPDATE public.products SET price_cents=20000 WHERE id=1 RETURNING 1) SELECT txid_current() FROM u")
@@ -102,7 +102,6 @@ pass "unread write classified clean (no false dependents)"
 # catch it either, being a RECALL gate: over-approximation only makes it greener.
 # ---------------------------------------------------------------------------
 echo "==> issue #192: an indexed read implicates ONLY the row it read"
-: > "$DATADIR/eter_ssi.wal" 2>/dev/null || true
 PSQL "SELECT eter.refresh_dependencies()" >/dev/null
 WREAD=$(PSQL "WITH u AS (UPDATE public.products SET price_cents=31000 WHERE id=1 RETURNING 1) SELECT txid_current() FROM u")
 WUNREAD=$(PSQL "WITH u AS (UPDATE public.products SET price_cents=32000 WHERE id=2 RETURNING 1) SELECT txid_current() FROM u")
@@ -125,7 +124,6 @@ NCOARSE=$(PSQL "SELECT count(*) FROM eter.dependencies WHERE txid=$R192 AND depe
 pass "indexed read → tuple-precise edge to the row read, NO edge to the unread write (issue #192)"
 
 echo "==> issue #192: an index scan that matched NOTHING still over-approximates (sound)"
-: > "$DATADIR/eter_ssi.wal" 2>/dev/null || true
 PSQL "SELECT eter.refresh_dependencies()" >/dev/null
 WEMPTY=$(PSQL "WITH u AS (UPDATE public.products SET price_cents=33000 WHERE id=2 RETURNING 1) SELECT txid_current() FROM u")
 REMPTY=$("$PGB/psql" "$DB" -tAq <<SQL | tail -1
@@ -155,7 +153,6 @@ pass "empty index scan still surfaces the coarse relation edge (conservatism pre
 # table-level relation edge above the cap.
 # ---------------------------------------------------------------------------
 echo "==> lever 3: an opt-in SEQSCAN read is captured PER-ROW (tuple), coarse suppressed"
-: > "$DATADIR/eter_ssi.wal" 2>/dev/null || true
 PSQL "SELECT eter.refresh_dependencies()" >/dev/null   # drain anything pending
 W3=$(PSQL "WITH u AS (UPDATE public.products SET price_cents=21000 WHERE id=1 RETURNING 1) SELECT txid_current() FROM u")
 R3=$("$PGB/psql" "$DB" -tAq <<'SQL' | tail -1
@@ -176,7 +173,6 @@ REL3=$(PSQL "SELECT count(*) FROM eter.dependencies WHERE txid=$R3 AND kind='rw'
 pass "seqscan read captured per-row (tuple); coarse relation over-approx suppressed"
 
 echo "==> lever 3: beyond the cap, capture falls back to SOUND coarse (relation)"
-: > "$DATADIR/eter_ssi.wal" 2>/dev/null || true
 W4=$(PSQL "WITH u AS (UPDATE public.products SET price_cents=22000 WHERE id=1 RETURNING 1) SELECT txid_current() FROM u")
 R4=$("$PGB/psql" "$DB" -tAq <<'SQL' | tail -1
 BEGIN;
@@ -195,3 +191,4 @@ pass "cap exceeded → sound table-level over-approximation (relation)"
 
 echo ""
 echo "ALL PHASE 2 OBSERVE-MODE CHECKS PASSED ✅  (READ COMMITTED, zero 40001s)"
+PSQL "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE 'eter_test_reads_%' AND database = current_database()" >/dev/null 2>&1 || true

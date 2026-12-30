@@ -19,12 +19,13 @@ fail(){ echo "  ✗ $1"; exit 1; }
 
 "$PGB/psql" "$DB" -q -v ON_ERROR_STOP=1 -f ext/eter/eter.sql >/dev/null 2>&1
 "$PGB/psql" "$DB" -q -c "DROP EXTENSION IF EXISTS eter_ssi; CREATE EXTENSION eter_ssi;" >/dev/null
+"$PGB/psql" "$DB" -q -v ON_ERROR_STOP=1 -f test/reads-from-wal.sql >/dev/null
 "$PGB/psql" "$DB" -q -v ON_ERROR_STOP=1 <<'SQL' >/dev/null
 -- Probes read-dependency capture, not the write-capture substrate, so it uses
 -- the trigger oracle for write-history. capture_mode='trigger' is the test-only
 -- override (product default 'auto' = sidecar, which refuses without one).
 SET eter.capture_mode='trigger';
-TRUNCATE eter.history, eter.dependencies, eter.ssi_reads, eter.markers, eter.tracked;
+TRUNCATE eter.history, eter.dependencies, eter.read_set, eter.markers, eter.tracked;
 DROP TABLE IF EXISTS public.big, public.sink CASCADE;
 CREATE TABLE public.big  (id bigint PRIMARY KEY, v int);
 CREATE TABLE public.sink (id bigint PRIMARY KEY, note text);
@@ -35,8 +36,7 @@ SELECT eter.track('public.sink');
 SQL
 
 DBOID=$(PSQL "SELECT oid FROM pg_database WHERE datname=current_database()")
-PSQL "TRUNCATE eter.ssi_reads, eter.dependencies, eter.history" >/dev/null
-: > "$PGDATADIR/eter_ssi.$DBOID.wal" 2>/dev/null || true
+PSQL "TRUNCATE eter.read_set, eter.dependencies, eter.history" >/dev/null
 
 # confirm the plan WOULD be parallel under these settings (diagnostic)
 PLAN=$("$PGB/psql" "$DB" -tAc "SET max_parallel_workers_per_gather=4; SET parallel_setup_cost=0; SET parallel_tuple_cost=0; SET min_parallel_table_scan_size=0; SET enable_indexscan=off; SET enable_bitmapscan=off; EXPLAIN (FORMAT TEXT) SELECT count(*) FROM public.big WHERE v>0" 2>/dev/null)
@@ -64,7 +64,7 @@ SQL
 
 PSQL "SELECT eter.refresh_dependencies()" >/dev/null
 
-# The read set is drained to eter.ssi_reads then derived into eter.dependencies
+# The read set is drained to eter.read_set then derived into eter.dependencies
 # and ssi_reads is truncated each cycle, so assert on the DERIVED edge, not ssi_reads.
 EDGE=$(PSQL "SELECT count(*) FROM eter.dependencies WHERE txid=$R AND depends_on=$W AND kind='rw'")
 echo "  writer W=$W  parallel reader R=$R  rw-edges(R→W)=$EDGE"
@@ -72,3 +72,4 @@ echo "  writer W=$W  parallel reader R=$R  rw-edges(R→W)=$EDGE"
                        || fail "parallel read-dependency NOT captured, harvest GAP"
 
 echo "PARALLEL PROBE DONE"
+PSQL "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE 'eter_test_reads_%' AND database = current_database()" >/dev/null 2>&1 || true

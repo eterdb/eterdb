@@ -6,53 +6,49 @@ CDC/proxy can see, and what makes an undo `dependent` when a later transaction o
 *read* (never wrote) the rows being reversed.
 
 ## How it works
-- **Capture (off the commit path).** An `XactCallback` at `PRE_COMMIT` reads the
-  committing backend's SIREAD predicate locks via the exported
-  `GetPredicateLockStatusData()` (filtered to its own vxid + database) and appends
-  `(reader_xid, reloid, block, offset, locktype, read_pk)` to a per-database
-  append-only SSI-WAL (`$PGDATA/eter_ssi.<dboid>.wal`). The `read_pk` is the read
-  row's primary key, resolved **eagerly at read time**: a tuple/index read hook
+- **Capture.** An `XactCallback` at `PRE_COMMIT` (and `PRE_PREPARE`) reads the
+  committing backend's SIREAD predicate locks and emits them as a transactional
+  logical message (prefix `eter_ssi`): a JSON array of
+  `[table, locktype, [pk, ...]]` groups. The `pk` is the read row's
+  primary key, resolved **eagerly at read time**: a tuple/index read hook
   (`eter_tuple_read_hook` / `eter_index_read_hook`) `heap_copytuple`s the live row
-  into a per-txn stash and `eter.resolve_pk`s it at `PRE_COMMIT`, so it survives
-  the vacuum / HOT line-pointer reuse that a drain-time lookup used to race (the
-  false-clean the `test/false-clean.sh` gate caught). Read-only transactions (no
-  xid) are skipped, they can never be an undo target nor constrain a reversal.
+  into a per-txn stash, so it survives vacuum / HOT line-pointer reuse. The
+  message is part of the transaction's WAL, so it arrives when the transaction
+  commits and never if it rolls back. Read-only transactions (no xid) are skipped,
+  they can never be an undo target nor constrain a reversal.
 - **Two modes.**
   - *Strict*, at SERIALIZABLE, on stock Postgres. (`test/ssi.sh`)
   - *Observe*, at READ COMMITTED, on the EterDB-patched engine
     (`eter_observe_mode`, see `pg/`), with zero serialization failures. Observe
     capture is backend-local (`LocalPredicateLockHash`, no shared
     `SERIALIZABLEXACT`), harvested at `PRE_COMMIT`. (`test/observe.sh`)
-- **Drain → graph.** `eter.drain_ssi_wal()` (C/SPI) ingests the WAL into
-  `eter.ssi_reads`; `eter.derive_dependencies()` matches each read to the writes
-  that touched the same **`(table, pk)`** (the read's `read_pk` against each
-  write's PK from `eter.history`) to produce real `rw` read-edges in
-  `eter.dependencies`. Matching by PK rather than `ctid` is what lets read-edges
-  resolve in sidecar mode, where logical-decoding writes have no `ctid`
-  (`history.tid` is NULL); block/relation granularity remains the safe
-  over-approximation when a precise PK is absent. `eter.refresh_dependencies()`
-  does both and then clears `ssi_reads` (bounded growth). `preview_undo`
+- **Store → graph.** The capture sidecar writes each message into `eter.read_set`
+  in the same transaction as the reader's history rows.
+  `eter.derive_from_read_set()` matches each read to the writes that touched the
+  same **`(table, pk)`** and records `rw` edges in `eter.dependencies`;
+  page/relation reads over-approximate to the table. Preview runs it on demand,
+  and in single-database mode the sidecar also runs it on a timer. `preview_undo`
   classifies `dependent` on ww OR rw edges.
-- **Background worker (auto-drain).** When loaded via `shared_preload_libraries`,
-  a bgworker periodically runs `refresh_dependencies()` on a configured database, so
-  dependencies appear without an explicit call:
-  ```
-  shared_preload_libraries = 'eter_ssi'
-  eter_ssi.drain_database = '<db>'        # one worker drains one database
-  eter_ssi.drain_interval_ms = 300
-  ```
-  (Capture also works via `session_preload_libraries` without the worker.)
+- **No sidecar.** `test/reads-from-wal.sql` loads the messages from a logical slot
+  for the suites that run without one.
 
 ## Build / install
 ```bash
 make PG_CONFIG="$(which pg_config)" install
 psql "$DB" -c "CREATE EXTENSION eter_ssi;"
 # strict mode: run workload at SERIALIZABLE.
+# both modes need wal_level=logical and the capture sidecar.
 # observe mode: needs the patched engine (pg/), then eter_observe_mode=on at READ COMMITTED.
 ```
 
 ## Scope / remaining
-- The SSI-WAL is a file (append at commit). A shared-memory ring buffer (per the
-  pitch) is a later optimization off even the file-append path.
-- One drain worker per database; multi-database hosting would spawn one each.
+- Each row read costs about 7 bytes of WAL. A read set over 16 MB is split
+  across several messages.
 - Tuple/page/relation match granularity; page/relation is the safe over-approximation.
+- A primary key value stored out of line (TOAST) is recorded at table level.
+- The sidecar refuses to start against an engine whose loaded `eter_ssi` does not
+  report `eter_ssi.read_transport`. An older sidecar cannot detect a newer engine
+  and drops every read set, so upgrade the engine and control plane together.
+- Any role can write a message with the `eter_ssi` prefix. The sidecar skips one
+  it cannot decode; a well-formed one adds read dependencies to its sender's own
+  transaction.

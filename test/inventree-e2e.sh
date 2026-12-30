@@ -17,7 +17,7 @@
 #   4. Cohort reversal of a bad batch by statement-shape + value (CLI, cross-DB)
 #   5. Tier-2 read-derived decision: read-set forwarded to the store, derived THERE
 #      at preview, surfaced as a read-dependent; clean_only undo refuses
-#   + final assertion: the TENANT holds 0 history / 0 dependencies / 0 ssi_reads.
+#   + final assertion: the TENANT holds 0 history / 0 dependencies / 0 read_set.
 #
 # Requires the patched Postgres (PG18) built into .pgbuild18 (see pg/README.md);
 # override with PGBUILD=/path/to/prefix.
@@ -38,7 +38,7 @@ META_MP=$WORK/pgmeta;                                           META_PORT=5502
 DBURL="postgres://eter@localhost:$PORT/eter"
 META_URL="postgres://eter@localhost:$META_PORT/eter_meta"
 SLOT=eter_slot
-FIX=/tmp/inventree_data.json
+FIX=/tmp/inventree_data-32e83c6.json
 # Sidecars are Go (docs/adr/0001-sidecars-in-go.md), build static binaries once.
 command -v go >/dev/null || { echo "Go toolchain required"; exit 1; }
 CAP=$WORK/eter-capture
@@ -124,7 +124,7 @@ psql "$META_URL" -q -f "$ROOT/ext/eter/eter.sql" >/dev/null
 pass "meta store up; engine applied (read-side derive is here)"
 
 echo "==> load the InvenTree demo dataset (real Django fixture)"
-[ -f "$FIX" ] || curl -sSL -o "$FIX" https://raw.githubusercontent.com/inventree/demo-dataset/master/inventree_data.json
+[ -f "$FIX" ] || curl -sSL -o "$FIX" https://raw.githubusercontent.com/inventree/demo-dataset/32e83c63a444d1c850ef78e7feab1af95dcd862c/inventree_data.json
 node "$ROOT/test/inventree/gen-sql.mjs" "$FIX" > "$WORK/itree_load.sql"
 psql "$DBURL" -q -v ON_ERROR_STOP=1 -f "$WORK/itree_load.sql" >/dev/null
 PARTS=$(PSQL "SELECT count(*) FROM public.part_part")
@@ -290,14 +290,13 @@ pass "OBSERVE known limit: an unindexed seqscan that matched NOTHING still over-
 
 # ===========================================================================
 echo "==> TENANT IS CLEAN: zero durable EterDB metadata in the tenant DB"
-# Observe mode stages every read's predicate targets in eter.ssi_reads; the
+# Observe mode stages every read's predicate targets in eter.read_set; the
 # sidecar forwarder ships + clears them. Wait for that drain before asserting.
-i=0; while [ "$(PSQL "SELECT count(*) FROM eter.ssi_reads")" != "0" ]; do i=$((i+1)); [ $i -gt 120 ] && fail "forwarder never cleared tenant ssi_reads (observe staging)"; sleep 0.5; done
 [ "$(PSQL "SELECT count(*) FROM eter.history")" = "0" ]      || fail "tenant has history rows, expected ZERO (it all is in the store)"
 [ "$(PSQL "SELECT count(*) FROM eter.dependencies")" = "0" ] || fail "tenant has dependency rows, expected ZERO"
-[ "$(PSQL "SELECT count(*) FROM eter.ssi_reads")" = "0" ]    || fail "tenant has staged reads, forwarder did not clear ssi_reads"
+[ "$(PSQL "SELECT count(*) FROM eter.read_set")" = "0" ]    || fail "tenant has staged reads, reads were staged in the tenant"
 [ "$(PSQL_M "SELECT count(*) FROM eter.history WHERE NOT is_undo")" -ge "$NDEL" ] || fail "store is missing the captured history"
-pass "tenant: 0 history / 0 dependencies / 0 ssi_reads, full cycle ran with all durable metadata in the store"
+pass "tenant: 0 history / 0 dependencies / 0 read_set, full cycle ran with all durable metadata in the store"
 
 echo ""
 echo "ALL PHASE 3 INVENTREE E2E (TWO-DB / EXTERNALIZED) CHECKS PASSED ✅"

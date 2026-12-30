@@ -32,6 +32,7 @@ fail() { echo "  ✗ $1"; exit 1; }
 jq_class() { node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{const o=JSON.parse(s);process.stdout.write(o[process.argv[1]]===undefined?"":JSON.stringify(o[process.argv[1]]))})' "$1"; }
 
 cleanup() {
+  $PSQL "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE 'eter_test_reads_%' AND database = current_database()" >/dev/null 2>&1 || true
   if [ "$STARTED_CLUSTER" = "1" ]; then
     "$PGB/pg_ctl" -D "$DATADIR" stop -m fast >/dev/null 2>&1 || true
   fi
@@ -58,13 +59,14 @@ $PSQL "SELECT 1" >/dev/null || fail "Postgres not reachable at $DBURL"
 "$PGB/psql" "$DBURL" -q -c "DROP EXTENSION IF EXISTS eter_ssi; CREATE EXTENSION eter_ssi;" \
                  -c "ALTER DATABASE $($PSQL 'SELECT current_database()') SET session_preload_libraries='eter_ssi';" \
                  -c "ALTER DATABASE $($PSQL 'SELECT current_database()') SET eter_observe_mode=off;"
+"$PGB/psql" "$DBURL" -q -v ON_ERROR_STOP=1 -f test/reads-from-wal.sql >/dev/null
 "$PGB/psql" "$DBURL" -q -v ON_ERROR_STOP=1 <<'SQL'
 -- This suite tests SSI read-dependency capture, not the capture substrate, so it
 -- uses the in-DB trigger oracle for write-history rather than standing up a
 -- capture sidecar. capture_mode='trigger' is the test-only override (the product
 -- default is 'auto' = sidecar, which refuses without a running sidecar).
 SET eter.capture_mode='trigger';
-TRUNCATE eter.history, eter.dependencies, eter.ssi_reads, eter.markers, eter.tracked;
+TRUNCATE eter.history, eter.dependencies, eter.read_set, eter.markers, eter.tracked;
 DROP TABLE IF EXISTS public.orders, public.products CASCADE;
 CREATE TABLE public.products (id bigint PRIMARY KEY, price_cents int);
 CREATE TABLE public.orders   (id bigint PRIMARY KEY, product_id bigint, charged_cents int);
