@@ -17,7 +17,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/eterdb/eterdb/cli/internal/client"
 	"github.com/eterdb/eterdb/cli/internal/core"
 )
 
@@ -99,23 +98,25 @@ func demoPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	return pgxpool.NewWithConfig(ctx, cfg)
 }
 
+// History reads captured writes: the orchestrator for the containerized stack,
+// whose metadata store the host cannot reach, else a DirectClient.
+type History interface {
+	Show(context.Context, int64) ([]map[string]any, error)
+}
+
 // WaitForCapture blocks until txid's writes have been captured into eter.history
 // (the meta store, in the two-DB control-plane shape), so a log/preview right
 // after an incident is deterministic under async sidecar capture. Best-effort
 // with a bounded timeout: returns nil once the rows land, or an error the caller
 // can surface as "capture never arrived (is the control plane running?)".
-func WaitForCapture(ctx context.Context, c interface {
-	Show(context.Context, int64) ([]map[string]any, error)
-}, txid int64) error {
+func WaitForCapture(ctx context.Context, c History, txid int64) error {
 	return WaitForCaptureTimeout(ctx, c, txid, 20*time.Second)
 }
 
 // WaitForCaptureTimeout is WaitForCapture with a caller-chosen bound. Draining the
 // seed backlog (SeedResult.Watermark) needs a longer window than the incident wait,
 // since the whole boosted seed decodes ahead of it.
-func WaitForCaptureTimeout(ctx context.Context, c interface {
-	Show(context.Context, int64) ([]map[string]any, error)
-}, txid int64, timeout time.Duration) error {
+func WaitForCaptureTimeout(ctx context.Context, c History, txid int64, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	delay := 100 * time.Millisecond
 	for {
@@ -143,15 +144,10 @@ func WaitForCaptureTimeout(ctx context.Context, c interface {
 // waitForSeedDrain blocks until capture has caught up through the seed watermark,
 // so a subsequently-fired incident isn't queued behind the (boosted) seed backlog.
 // No-op if there is no watermark (e.g. trigger mode, where capture is synchronous).
-func waitForSeedDrain(ctx context.Context, dsn string, sr *SeedResult) error {
+func waitForSeedDrain(ctx context.Context, c History, sr *SeedResult) error {
 	if sr == nil || sr.Watermark == 0 {
 		return nil
 	}
-	c, err := client.NewDirectClient(ctx, dsn)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
 	return WaitForCaptureTimeout(ctx, c, sr.Watermark, 120*time.Second)
 }
 
@@ -431,8 +427,9 @@ func DropOrders(ctx context.Context, dsn string) error {
 	return err
 }
 
-// Up seeds the schema + data and fires the incident.
-func Up(ctx context.Context, dsn string, dependent bool) (*Result, error) {
+// Up seeds the schema + data into dsn and fires the incident, waiting on history
+// for capture to record it.
+func Up(ctx context.Context, dsn string, history History, dependent bool) (*Result, error) {
 	pool, err := demoPool(ctx, dsn)
 	if err != nil {
 		return nil, err
@@ -453,7 +450,7 @@ func Up(ctx context.Context, dsn string, dependent bool) (*Result, error) {
 	// 4b. Drain the seed backlog through capture before the incident, so the
 	//     incident's capture wait (step 7) measures only the incident, not the
 	//     ~49k-row seed (issue #182) queued ahead of it in the async pipeline.
-	if err := waitForSeedDrain(ctx, dsn, sr); err != nil {
+	if err := waitForSeedDrain(ctx, history, sr); err != nil {
 		return nil, err
 	}
 
@@ -476,19 +473,13 @@ func Up(ctx context.Context, dsn string, dependent bool) (*Result, error) {
 		dependentTxid = &dep
 	}
 
-	// Wait for the capture sidecar to record the incident (and any dependent) into
-	// the meta store, so a subsequent `eter preview`/`log` is deterministic under
-	// async capture. A meta-aware client reads history wherever the sidecar writes.
+	// Wait for the capture sidecar to record the incident (and any dependent), so a
+	// subsequent `eter preview`/`log` is deterministic under async capture.
 	waitTxid := inc.Txid
 	if dependentTxid != nil {
 		waitTxid = *dependentTxid
 	}
-	c, err := client.NewDirectClient(ctx, dsn)
-	if err != nil {
-		return nil, err
-	}
-	defer c.Close()
-	if err := WaitForCapture(ctx, c, waitTxid); err != nil {
+	if err := WaitForCapture(ctx, history, waitTxid); err != nil {
 		return nil, err
 	}
 
@@ -501,7 +492,23 @@ func Up(ctx context.Context, dsn string, dependent bool) (*Result, error) {
 	}, nil
 }
 
-// Down drops the demo schema and clears captured history.
+const dropDemoTables = "DROP TABLE IF EXISTS public.invoices, public.orders, public.products, public.customers CASCADE"
+
+// DropTables removes the demo schema and nothing else. Against the containerized
+// stack the history is in the metadata store, and the publication and slot belong
+// to a running capture sidecar.
+func DropTables(ctx context.Context, dsn string) error {
+	pool, err := demoPool(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	_, err = pool.Exec(ctx, dropDemoTables)
+	return err
+}
+
+// Down drops the demo schema and clears captured history, for a database whose
+// capture the caller runs.
 func Down(ctx context.Context, dsn string) error {
 	pool, err := demoPool(ctx, dsn)
 	if err != nil {
@@ -509,7 +516,7 @@ func Down(ctx context.Context, dsn string) error {
 	}
 	defer pool.Close()
 
-	if _, err := pool.Exec(ctx, "DROP TABLE IF EXISTS public.invoices, public.orders, public.products, public.customers CASCADE"); err != nil {
+	if _, err := pool.Exec(ctx, dropDemoTables); err != nil {
 		return err
 	}
 	if _, err := pool.Exec(ctx, "TRUNCATE eter.history, eter.dependencies, eter.markers, eter.tracked, eter.capture_state, eter.undo_txn"); err != nil {

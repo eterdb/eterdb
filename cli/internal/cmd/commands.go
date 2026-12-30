@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -611,13 +612,38 @@ func newDemoCmd(g *globalOpts) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			output.SetJSON(g.json)
 			cs := requireConnString(g)
-			r, err := demo.Up(cmd.Context(), cs, dependent)
+			var history demo.History
+			var stackEnv string
+			if url, token, ok := demoControlPlane(g); ok {
+				hc := client.NewHostedClient(url, token)
+				if _, err := hc.Status(cmd.Context()); err != nil {
+					return failWithHint(core.ExitDB, "the EterDB control plane is not answering at "+url,
+						"start the stack with `docker compose up -d`, or point at your own database with --db")
+				}
+				history = hc
+				// Later commands need a connection; any token works if the stack set none.
+				stackEnv = "export ETER_URL=" + url + " ETER_TOKEN=" + firstNonEmpty(token, "local")
+			} else {
+				dc, err := client.NewDirectClient(cmd.Context(), cs)
+				if err != nil {
+					return fail(core.ExitDB, cleanPgMessage(err.Error()))
+				}
+				defer dc.Close()
+				history = dc
+			}
+			r, err := demo.Up(cmd.Context(), cs, history, dependent)
 			if err != nil {
 				return fail(core.ExitDB, err.Error())
+			}
+			if stackEnv != "" {
+				r.DashboardHint = "Run: " + stackEnv + " && eter preview " + strconv.FormatInt(r.IncidentTxid, 10)
 			}
 			output.Emit(r, func() {
 				output.Info("Demo ready. The incident corrupted %d invoices in one transaction (txid %d).",
 					r.InvoicesCorrupted, r.IncidentTxid)
+				if stackEnv != "" {
+					output.Info("First:   %s", stackEnv)
+				}
 				output.Info("Try it:  eter preview %d", r.IncidentTxid)
 				output.Info("Then:    eter undo %d --apply", r.IncidentTxid)
 				if r.DependentTxid != nil {
@@ -640,7 +666,8 @@ func newDemoCmd(g *globalOpts) *cobra.Command {
 
 			// If `eter demo` brought up the containerized stack, `down -v` removes
 			// it wholesale (containers + volumes), which subsumes the SQL teardown.
-			if g.url == "" && os.Getenv("ETER_URL") == "" && demo.StackRunning(ctx) {
+			url, _, onStack := demoControlPlane(g)
+			if (!onStack || url == demoOrchURL()) && demo.StackRunning(ctx) {
 				if err := demo.StackDown(ctx, os.Stderr); err != nil {
 					return fail(core.ExitDB, "stopping the stack: "+err.Error())
 				}
@@ -649,9 +676,13 @@ func newDemoCmd(g *globalOpts) *cobra.Command {
 				return nil
 			}
 
-			// Bring-your-own-Postgres: drop the demo schema + captured history in place.
+			// A stack the operator started, or bring-your-own-Postgres.
 			cs := requireConnString(g)
-			if err := demo.Down(ctx, cs); err != nil {
+			teardown := demo.Down
+			if onStack {
+				teardown = demo.DropTables
+			}
+			if err := teardown(ctx, cs); err != nil {
 				return fail(core.ExitDB, err.Error())
 			}
 			output.Emit(map[string]any{"ok": true}, func() { output.Info("demo torn down.") })
@@ -661,6 +692,23 @@ func newDemoCmd(g *globalOpts) *cobra.Command {
 
 	demoCmd.AddCommand(up, down)
 	return demoCmd
+}
+
+// demoOrchURL is the orchestrator the compose stack publishes.
+func demoOrchURL() string { return "http://localhost:" + demo.OrchPort() }
+
+// demoControlPlane reports whether the demo commands read history through an
+// orchestrator, and which: --url or ETER_URL, else the compose stack's when no
+// database was named.
+func demoControlPlane(g *globalOpts) (url, token string, ok bool) {
+	url = firstNonEmpty(g.url, os.Getenv("ETER_URL"))
+	if url == "" {
+		if g.db != "" || os.Getenv("DATABASE_URL") != "" {
+			return "", "", false
+		}
+		url = demoOrchURL()
+	}
+	return url, firstNonEmpty(g.token, os.Getenv("ETER_TOKEN"), os.Getenv("ETER_API_TOKEN")), true
 }
 
 // runDemoTUI drives the interactive Bubble Tea walkthrough. It needs a real
